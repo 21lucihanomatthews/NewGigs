@@ -1,0 +1,6 @@
+{
+  "name": "MapSphere - OpenStreetMap & User Location Studio",
+  "description": "An interactive OpenStreetMap application featuring live user geolocation, custom pins, place search, tile layers, and free open-source mapping tools with zero API costs.",
+  "requestFramePermissions": ["geolocation", "camera"],
+  "majorCapabilities": []
+}

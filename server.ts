@@ -1,0 +1,1690 @@
+import 'dotenv/config';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import express, { Request, Response, NextFunction } from 'express';
+import { WebSocketServer, WebSocket } from 'ws';
+
+const PORT = 3000;
+const ADMIN_EMAIL = 'timegig2026@gmail.com';
+const FIREBASE_CERTS_URL = 'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
+
+interface FirebaseConfig {
+  projectId: string;
+}
+
+function loadFirebaseProjectId(): string {
+  try {
+    const raw = fs.readFileSync(path.resolve(process.cwd(), 'firebase-applet-config.json'), 'utf8');
+    const parsed = JSON.parse(raw) as FirebaseConfig;
+    return parsed.projectId || '';
+  } catch {
+    return '';
+  }
+}
+
+const FIREBASE_PROJECT_ID = loadFirebaseProjectId();
+
+// Cache Google's Firebase Auth public x509 certificates
+let cachedCerts: Record<string, string> = {};
+let certsExpiresAt = 0;
+
+async function getFirebasePublicCerts(): Promise<Record<string, string>> {
+  const now = Date.now();
+  if (now < certsExpiresAt && Object.keys(cachedCerts).length > 0) {
+    return cachedCerts;
+  }
+  const res = await fetch(FIREBASE_CERTS_URL);
+  if (!res.ok) {
+    throw new Error('Failed to fetch Firebase public certificates');
+  }
+  const cacheControl = res.headers.get('cache-control') || '';
+  const maxAgeMatch = cacheControl.match(/max-age=(\d+)/i);
+  const maxAgeSec = maxAgeMatch ? Number(maxAgeMatch[1]) : 3600;
+  cachedCerts = (await res.json()) as Record<string, string>;
+  certsExpiresAt = now + Math.max(60, maxAgeSec) * 1000;
+  return cachedCerts;
+}
+
+interface AuthUser {
+  uid: string;
+  email: string;
+  name: string;
+}
+
+interface AuthenticatedRequest extends Request {
+  authUser?: AuthUser;
+}
+
+function base64UrlToBuffer(input: string): Buffer {
+  const normalized = input.replace(/-/g, '+').replace(/_/g, '/');
+  const pad = normalized.length % 4 === 0 ? '' : '='.repeat(4 - (normalized.length % 4));
+  return Buffer.from(normalized + pad, 'base64');
+}
+
+async function verifyFirebaseIdToken(token: string): Promise<AuthUser> {
+  const parts = token.split('.');
+  if (parts.length !== 3) {
+    throw new Error('Malformed token');
+  }
+  const [headerB64, payloadB64, signatureB64] = parts;
+  const header = JSON.parse(base64UrlToBuffer(headerB64).toString('utf8')) as {
+    alg?: string;
+    kid?: string;
+  };
+  const payload = JSON.parse(base64UrlToBuffer(payloadB64).toString('utf8')) as {
+    aud?: string;
+    iss?: string;
+    sub?: string;
+    exp?: number;
+    iat?: number;
+    email?: string;
+    name?: string;
+  };
+
+  if (header.alg !== 'RS256' || !header.kid) {
+    throw new Error('Unsupported token header');
+  }
+  if (!FIREBASE_PROJECT_ID) {
+    throw new Error('Missing Firebase project configuration');
+  }
+  const expectedIssuer = `https://securetoken.google.com/${FIREBASE_PROJECT_ID}`;
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (payload.aud !== FIREBASE_PROJECT_ID || payload.iss !== expectedIssuer) {
+    throw new Error('Token audience or issuer mismatch');
+  }
+  if (typeof payload.exp !== 'number' || payload.exp <= nowSec) {
+    throw new Error('Token expired');
+  }
+  if (typeof payload.sub !== 'string' || !payload.sub) {
+    throw new Error('Missing subject');
+  }
+
+  let certs = await getFirebasePublicCerts();
+  let cert = certs[header.kid];
+  if (!cert) {
+    certsExpiresAt = 0;
+    certs = await getFirebasePublicCerts();
+    cert = certs[header.kid];
+  }
+  if (!cert) {
+    throw new Error('Signing certificate not found');
+  }
+
+  const verifier = crypto.createVerify('RSA-SHA256');
+  verifier.update(`${headerB64}.${payloadB64}`);
+  verifier.end();
+  const isValid = verifier.verify(cert, base64UrlToBuffer(signatureB64));
+  if (!isValid) {
+    throw new Error('Invalid token signature');
+  }
+
+  return {
+    uid: payload.sub,
+    email: typeof payload.email === 'string' ? payload.email : '',
+    name: typeof payload.name === 'string' ? payload.name : '',
+  };
+}
+
+async function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  const authHeader = req.headers.authorization || '';
+  if (!authHeader.startsWith('Bearer ')) {
+    res.status(401).json({ error: 'Authentication required' });
+    return;
+  }
+  const token = authHeader.slice(7).trim();
+  if (!token) {
+    res.status(401).json({ error: 'Authentication required' });
+    return;
+  }
+  try {
+    req.authUser = await verifyFirebaseIdToken(token);
+    next();
+  } catch {
+    res.status(401).json({ error: 'Invalid or expired authentication token' });
+  }
+}
+
+// Initialize SQLite database for all non-auth user & application data
+const dataDir = path.resolve(process.cwd(), 'data');
+fs.mkdirSync(dataDir, { recursive: true });
+const dbPath = path.resolve(dataDir, 'mapsphere.db');
+const sqlite = new DatabaseSync(dbPath);
+
+sqlite.exec(`
+  PRAGMA journal_mode = WAL;
+
+  CREATE TABLE IF NOT EXISTS seekers (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    role TEXT NOT NULL,
+    trade TEXT NOT NULL,
+    experience TEXT NOT NULL,
+    reference TEXT NOT NULL,
+    location TEXT NOT NULL,
+    avatar TEXT NOT NULL,
+    rate REAL NOT NULL,
+    rating REAL NOT NULL DEFAULT 5.0,
+    ratingCount INTEGER NOT NULL DEFAULT 0,
+    lat REAL NOT NULL,
+    lng REAL NOT NULL,
+    isOnline INTEGER NOT NULL DEFAULT 1,
+    uid TEXT NOT NULL,
+    createdAt TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS referrals (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    reward REAL NOT NULL,
+    code TEXT NOT NULL,
+    uid TEXT NOT NULL,
+    createdAt TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS gigs (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    company TEXT NOT NULL,
+    pay REAL NOT NULL,
+    location TEXT NOT NULL,
+    experienceNeeded TEXT NOT NULL DEFAULT '',
+    experienceYears TEXT NOT NULL DEFAULT '',
+    scheduleType TEXT NOT NULL DEFAULT 'immediately',
+    gigDate TEXT NOT NULL DEFAULT '',
+    gigTime TEXT NOT NULL DEFAULT '',
+    lat REAL NOT NULL DEFAULT 40.7128,
+    lng REAL NOT NULL DEFAULT -74.0060,
+    ownerName TEXT NOT NULL DEFAULT '',
+    ownerAvatar TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'open',
+    uid TEXT NOT NULL,
+    createdAt TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS gig_applications (
+    id TEXT PRIMARY KEY,
+    gigId TEXT NOT NULL,
+    gigTitle TEXT NOT NULL,
+    gigCompany TEXT NOT NULL,
+    gigPay REAL NOT NULL,
+    gigLocation TEXT NOT NULL,
+    gigExperienceNeeded TEXT NOT NULL DEFAULT '',
+    gigExperienceYears TEXT NOT NULL DEFAULT '',
+    gigScheduleType TEXT NOT NULL DEFAULT 'immediately',
+    gigDate TEXT NOT NULL DEFAULT '',
+    gigTime TEXT NOT NULL DEFAULT '',
+    ownerUid TEXT NOT NULL,
+    ownerName TEXT NOT NULL,
+    ownerAvatar TEXT NOT NULL DEFAULT '',
+    applicantUid TEXT NOT NULL,
+    applicantName TEXT NOT NULL,
+    applicantEmail TEXT NOT NULL,
+    applicantAvatar TEXT NOT NULL DEFAULT '',
+    applicantVerified INTEGER NOT NULL DEFAULT 0,
+    applicantMessage TEXT NOT NULL DEFAULT '',
+    applicantExperience TEXT NOT NULL DEFAULT '',
+    applicantLat REAL NOT NULL,
+    applicantLng REAL NOT NULL,
+    destLat REAL NOT NULL,
+    destLng REAL NOT NULL,
+    destLabel TEXT NOT NULL,
+    status TEXT NOT NULL,
+    rating REAL,
+    applicantAcknowledged INTEGER NOT NULL DEFAULT 0,
+    cancelReason TEXT NOT NULL DEFAULT '',
+    cancelledByUid TEXT NOT NULL DEFAULT '',
+    cancelledByName TEXT NOT NULL DEFAULT '',
+    cancelledByRole TEXT NOT NULL DEFAULT '',
+    cancelAcknowledged INTEGER NOT NULL DEFAULT 0,
+    createdAt TEXT NOT NULL,
+    acceptedAt TEXT NOT NULL DEFAULT '',
+    completedAt TEXT NOT NULL DEFAULT '',
+    cancelledAt TEXT NOT NULL DEFAULT ''
+  );
+
+  CREATE TABLE IF NOT EXISTS marketplace (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    price REAL NOT NULL,
+    location TEXT NOT NULL,
+    image TEXT NOT NULL,
+    images TEXT NOT NULL DEFAULT '[]',
+    category TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    lat REAL NOT NULL DEFAULT 40.7128,
+    lng REAL NOT NULL DEFAULT -74.0060,
+    ownerName TEXT NOT NULL DEFAULT '',
+    ownerAvatar TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'available',
+    uid TEXT NOT NULL,
+    createdAt TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS marketplace_orders (
+    id TEXT PRIMARY KEY,
+    itemId TEXT NOT NULL,
+    itemTitle TEXT NOT NULL,
+    itemPrice REAL NOT NULL,
+    itemCategory TEXT NOT NULL DEFAULT 'General',
+    itemLocation TEXT NOT NULL,
+    itemImage TEXT NOT NULL,
+    intent TEXT NOT NULL DEFAULT 'buy',
+    sellerUid TEXT NOT NULL,
+    sellerName TEXT NOT NULL,
+    sellerAvatar TEXT NOT NULL DEFAULT '',
+    sellerLat REAL NOT NULL,
+    sellerLng REAL NOT NULL,
+    buyerUid TEXT NOT NULL,
+    buyerName TEXT NOT NULL,
+    buyerEmail TEXT NOT NULL,
+    buyerAvatar TEXT NOT NULL DEFAULT '',
+    buyerVerified INTEGER NOT NULL DEFAULT 0,
+    buyerNotes TEXT NOT NULL DEFAULT '',
+    buyerLat REAL NOT NULL,
+    buyerLng REAL NOT NULL,
+    destLat REAL NOT NULL,
+    destLng REAL NOT NULL,
+    destLabel TEXT NOT NULL,
+    status TEXT NOT NULL,
+    rating REAL,
+    buyerAcknowledged INTEGER NOT NULL DEFAULT 0,
+    cancelReason TEXT NOT NULL DEFAULT '',
+    cancelledByUid TEXT NOT NULL DEFAULT '',
+    cancelledByName TEXT NOT NULL DEFAULT '',
+    cancelledByRole TEXT NOT NULL DEFAULT '',
+    cancelAcknowledged INTEGER NOT NULL DEFAULT 0,
+    createdAt TEXT NOT NULL,
+    acceptedAt TEXT NOT NULL DEFAULT '',
+    completedAt TEXT NOT NULL DEFAULT '',
+    cancelledAt TEXT NOT NULL DEFAULT ''
+  );
+
+  CREATE TABLE IF NOT EXISTS verifications (
+    id TEXT PRIMARY KEY,
+    uid TEXT NOT NULL,
+    email TEXT NOT NULL,
+    idType TEXT NOT NULL,
+    selfieUrl TEXT NOT NULL,
+    frontIdUrl TEXT NOT NULL,
+    backIdUrl TEXT NOT NULL,
+    status TEXT NOT NULL,
+    createdAt TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS hire_requests (
+    id TEXT PRIMARY KEY,
+    seekerId TEXT NOT NULL,
+    seekerUid TEXT NOT NULL,
+    seekerName TEXT NOT NULL,
+    seekerAvatar TEXT NOT NULL,
+    seekerTrade TEXT NOT NULL,
+    seekerLat REAL NOT NULL,
+    seekerLng REAL NOT NULL,
+    rate REAL NOT NULL,
+    ownerUid TEXT NOT NULL,
+    ownerName TEXT NOT NULL,
+    ownerEmail TEXT NOT NULL,
+    ownerAvatar TEXT NOT NULL DEFAULT '',
+    ownerVerified INTEGER NOT NULL DEFAULT 0,
+    ownerNotes TEXT NOT NULL DEFAULT '',
+    destLat REAL NOT NULL,
+    destLng REAL NOT NULL,
+    destLabel TEXT NOT NULL,
+    status TEXT NOT NULL,
+    rating REAL,
+    seekerAcknowledged INTEGER NOT NULL DEFAULT 0,
+    cancelReason TEXT NOT NULL DEFAULT '',
+    cancelledByUid TEXT NOT NULL DEFAULT '',
+    cancelledByName TEXT NOT NULL DEFAULT '',
+    cancelledByRole TEXT NOT NULL DEFAULT '',
+    cancelAcknowledged INTEGER NOT NULL DEFAULT 0,
+    createdAt TEXT NOT NULL,
+    acceptedAt TEXT NOT NULL DEFAULT '',
+    completedAt TEXT NOT NULL DEFAULT '',
+    cancelledAt TEXT NOT NULL DEFAULT ''
+  );
+`);
+
+// Ensure existing SQLite gigs tables upgrade cleanly with new columns
+const gigCols = (sqlite.prepare('PRAGMA table_info(gigs)').all() as Array<{ name: string }>).map((c) => c.name);
+const requiredGigColumns: Array<[string, string]> = [
+  ['experienceNeeded', "TEXT NOT NULL DEFAULT ''"],
+  ['experienceYears', "TEXT NOT NULL DEFAULT ''"],
+  ['scheduleType', "TEXT NOT NULL DEFAULT 'immediately'"],
+  ['gigDate', "TEXT NOT NULL DEFAULT ''"],
+  ['gigTime', "TEXT NOT NULL DEFAULT ''"],
+  ['lat', 'REAL NOT NULL DEFAULT 40.7128'],
+  ['lng', 'REAL NOT NULL DEFAULT -74.0060'],
+  ['ownerName', "TEXT NOT NULL DEFAULT ''"],
+  ['ownerAvatar', "TEXT NOT NULL DEFAULT ''"],
+  ['status', "TEXT NOT NULL DEFAULT 'open'"],
+];
+for (const [colName, colDef] of requiredGigColumns) {
+  if (!gigCols.includes(colName)) {
+    sqlite.exec(`ALTER TABLE gigs ADD COLUMN ${colName} ${colDef};`);
+  }
+}
+
+const marketCols = (sqlite.prepare('PRAGMA table_info(marketplace)').all() as Array<{ name: string }>).map((c) => c.name);
+const requiredMarketColumns: Array<[string, string]> = [
+  ['description', "TEXT NOT NULL DEFAULT ''"],
+  ['lat', 'REAL NOT NULL DEFAULT 40.7128'],
+  ['lng', 'REAL NOT NULL DEFAULT -74.0060'],
+  ['ownerName', "TEXT NOT NULL DEFAULT ''"],
+  ['ownerAvatar', "TEXT NOT NULL DEFAULT ''"],
+  ['status', "TEXT NOT NULL DEFAULT 'available'"],
+  ['images', "TEXT NOT NULL DEFAULT '[]'"],
+];
+for (const [colName, colDef] of requiredMarketColumns) {
+  if (!marketCols.includes(colName)) {
+    sqlite.exec(`ALTER TABLE marketplace ADD COLUMN ${colName} ${colDef};`);
+  }
+}
+
+function mapSeekerRow(row: Record<string, unknown>) {
+  return {
+    ...row,
+    isOnline: Boolean(row.isOnline),
+  };
+}
+
+function mapHireRow(row: Record<string, unknown>) {
+  return {
+    ...row,
+    ownerVerified: Boolean(row.ownerVerified),
+    seekerAcknowledged: Boolean(row.seekerAcknowledged),
+    cancelAcknowledged: Boolean(row.cancelAcknowledged),
+    rating: row.rating === null ? undefined : Number(row.rating),
+  };
+}
+
+function mapGigApplicationRow(row: Record<string, unknown>) {
+  return {
+    ...row,
+    applicantVerified: Boolean(row.applicantVerified),
+    applicantAcknowledged: Boolean(row.applicantAcknowledged),
+    cancelAcknowledged: Boolean(row.cancelAcknowledged),
+    rating: row.rating === null ? undefined : Number(row.rating),
+  };
+}
+
+function mapMarketplaceRow(row: Record<string, unknown>) {
+  let parsedImages: string[] = [];
+  if (typeof row.images === 'string' && row.images.trim()) {
+    try {
+      const raw = JSON.parse(row.images);
+      if (Array.isArray(raw)) {
+        parsedImages = raw
+          .map((item) => safeImageDataOrUrl(item))
+          .filter(Boolean)
+          .slice(0, 4);
+      }
+    } catch {
+      parsedImages = [];
+    }
+  }
+  const coverImage = parsedImages[0] || safeImageDataOrUrl(row.image) || String(row.image || '');
+  if (parsedImages.length === 0 && coverImage) {
+    parsedImages = [coverImage];
+  }
+  return {
+    ...row,
+    image: coverImage,
+    images: parsedImages,
+  };
+}
+
+function mapMarketplaceOrderRow(row: Record<string, unknown>) {
+  return {
+    ...row,
+    buyerVerified: Boolean(row.buyerVerified),
+    buyerAcknowledged: Boolean(row.buyerAcknowledged),
+    cancelAcknowledged: Boolean(row.cancelAcknowledged),
+    rating: row.rating === null ? undefined : Number(row.rating),
+  };
+}
+
+function clampString(val: unknown, maxLen: number): string {
+  if (typeof val !== 'string') return '';
+  return val.trim().slice(0, maxLen);
+}
+
+function safeImageDataOrUrl(val: unknown, maxLen = 1500000): string {
+  if (typeof val !== 'string') return '';
+  const trimmed = val.trim();
+  if (!trimmed || trimmed.length > maxLen) return '';
+  if (
+    trimmed.startsWith('data:image/') ||
+    trimmed.startsWith('https://') ||
+    trimmed.startsWith('http://')
+  ) {
+    return trimmed;
+  }
+  return '';
+}
+
+async function startServer() {
+  const app = express();
+  app.use(express.json({ limit: '15mb' }));
+
+  const server = http.createServer(app);
+  const wss = new WebSocketServer({ server, path: '/ws' });
+
+  function broadcastSync(collectionName: string, actorUid?: string) {
+    const payload = JSON.stringify({
+      type: 'sync',
+      collection: collectionName,
+      actorUid: actorUid || null,
+      at: Date.now(),
+    });
+    wss.clients.forEach((client) => {
+      if (client.readyState === WebSocket.OPEN) {
+        client.send(payload);
+      }
+    });
+  }
+
+  wss.on('connection', (ws) => {
+    ws.send(JSON.stringify({ type: 'connected', at: Date.now() }));
+  });
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true, storage: 'sqlite' });
+  });
+
+  // Public bootstrap data for map markers and community directories
+  app.get('/api/bootstrap', (_req, res) => {
+    const seekers = (sqlite.prepare('SELECT * FROM seekers ORDER BY createdAt DESC').all() as Record<string, unknown>[]).map(mapSeekerRow);
+    const referrals = sqlite.prepare('SELECT * FROM referrals ORDER BY createdAt DESC').all();
+    const gigs = sqlite.prepare('SELECT * FROM gigs ORDER BY createdAt DESC').all();
+    const marketplace = (sqlite.prepare('SELECT * FROM marketplace ORDER BY createdAt DESC').all() as Record<string, unknown>[]).map(mapMarketplaceRow);
+    res.json({ seekers, referrals, gigs, marketplace });
+  });
+
+  // Protected verifications list: admin sees full IDs, regular users see their own full record + public avatar/status badges only
+  app.get('/api/verifications', requireAuth, (req: AuthenticatedRequest, res) => {
+    const authUser = req.authUser!;
+    const rows = sqlite.prepare('SELECT * FROM verifications ORDER BY createdAt DESC').all() as Record<string, unknown>[];
+    if (authUser.email === ADMIN_EMAIL) {
+      res.json({ items: rows });
+      return;
+    }
+    const sanitized = rows.map((row) => {
+      if (row.uid === authUser.uid) {
+        return row;
+      }
+      return {
+        id: row.id,
+        uid: row.uid,
+        email: '',
+        idType: '',
+        selfieUrl: row.selfieUrl,
+        frontIdUrl: '',
+        backIdUrl: '',
+        status: row.status,
+        createdAt: row.createdAt,
+      };
+    });
+    res.json({ items: sanitized });
+  });
+
+  app.post('/api/verifications', requireAuth, (req: AuthenticatedRequest, res) => {
+    const authUser = req.authUser!;
+    const idType = clampString(req.body?.idType, 80);
+    const selfieUrl = safeImageDataOrUrl(req.body?.selfieUrl);
+    const frontIdUrl = safeImageDataOrUrl(req.body?.frontIdUrl);
+    const backIdUrl = safeImageDataOrUrl(req.body?.backIdUrl);
+
+    if (!idType || !selfieUrl || !frontIdUrl) {
+      res.status(400).json({ error: 'Selfie photo, ID type, and front ID photo are required.' });
+      return;
+    }
+
+    const id = crypto.randomUUID();
+    const status = authUser.email === ADMIN_EMAIL ? 'approved' : 'pending';
+    const createdAt = new Date().toISOString();
+    const email = authUser.email || clampString(req.body?.email, 160);
+
+    sqlite
+      .prepare(
+        `INSERT INTO verifications (id, uid, email, idType, selfieUrl, frontIdUrl, backIdUrl, status, createdAt)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(id, authUser.uid, email, idType, selfieUrl, frontIdUrl, backIdUrl, status, createdAt);
+
+    broadcastSync('verifications', authUser.uid);
+    res.status(201).json({
+      item: { id, uid: authUser.uid, email, idType, selfieUrl, frontIdUrl, backIdUrl, status, createdAt },
+    });
+  });
+
+  app.patch('/api/verifications/:id', requireAuth, (req: AuthenticatedRequest, res) => {
+    const authUser = req.authUser!;
+    if (authUser.email !== ADMIN_EMAIL) {
+      res.status(403).json({ error: 'Only admin can approve or reject verifications.' });
+      return;
+    }
+    const status = req.body?.status;
+    if (status !== 'approved' && status !== 'rejected') {
+      res.status(400).json({ error: 'Invalid verification status.' });
+      return;
+    }
+    const result = sqlite.prepare('UPDATE verifications SET status = ? WHERE id = ?').run(status, req.params.id);
+    if (result.changes === 0) {
+      res.status(404).json({ error: 'Verification submission not found.' });
+      return;
+    }
+    broadcastSync('verifications', authUser.uid);
+    res.json({ ok: true });
+  });
+
+  // Register Seeker
+  app.post('/api/seekers', requireAuth, (req: AuthenticatedRequest, res) => {
+    const authUser = req.authUser!;
+    const name = clampString(req.body?.name, 100);
+    const trade = clampString(req.body?.trade, 100);
+    const role = clampString(req.body?.role, 100) || trade;
+    const experience = clampString(req.body?.experience, 1000);
+    const reference = clampString(req.body?.reference, 500);
+    const location = clampString(req.body?.location, 100) || 'Local Area';
+    const avatar = safeImageDataOrUrl(req.body?.avatar) || '';
+    const rate = Number(req.body?.rate) || 25;
+    const lat = Number(req.body?.lat);
+    const lng = Number(req.body?.lng);
+
+    if (!name || !trade || !experience || !reference || !Number.isFinite(lat) || !Number.isFinite(lng)) {
+      res.status(400).json({ error: 'Name, trade, experience, reference, and valid coordinates are required.' });
+      return;
+    }
+
+    const id = crypto.randomUUID();
+    const createdAt = new Date().toISOString();
+    sqlite
+      .prepare(
+        `INSERT INTO seekers (id, name, role, trade, experience, reference, location, avatar, rate, rating, ratingCount, lat, lng, isOnline, uid, createdAt)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 5.0, 0, ?, ?, 1, ?, ?)`
+      )
+      .run(id, name, role, trade, experience, reference, location, avatar, rate, lat, lng, authUser.uid, createdAt);
+
+    broadcastSync('seekers', authUser.uid);
+    res.status(201).json({
+      item: {
+        id,
+        name,
+        role,
+        trade,
+        experience,
+        reference,
+        location,
+        avatar,
+        rate,
+        rating: 5.0,
+        ratingCount: 0,
+        lat,
+        lng,
+        isOnline: true,
+        uid: authUser.uid,
+        createdAt,
+      },
+    });
+  });
+
+  // Edit Seeker Profile (Owner Only)
+  app.patch('/api/seekers/:id', requireAuth, (req: AuthenticatedRequest, res) => {
+    const authUser = req.authUser!;
+    const existing = sqlite.prepare('SELECT * FROM seekers WHERE id = ?').get(req.params.id) as Record<string, unknown> | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Seeker profile not found.' });
+      return;
+    }
+    if (existing.uid !== authUser.uid) {
+      res.status(403).json({ error: 'You can only edit your own seeker profile.' });
+      return;
+    }
+
+    const name = clampString(req.body?.name, 100) || String(existing.name);
+    const trade = clampString(req.body?.trade, 100) || String(existing.trade);
+    const role = clampString(req.body?.role, 100) || trade || String(existing.role);
+    const experience = clampString(req.body?.experience, 1000) || String(existing.experience);
+    const reference = clampString(req.body?.reference, 500) || String(existing.reference);
+    const location = clampString(req.body?.location, 100) || String(existing.location);
+    const avatar = safeImageDataOrUrl(req.body?.avatar) || String(existing.avatar || '');
+    const rate = Number.isFinite(Number(req.body?.rate)) ? Number(req.body?.rate) : Number(existing.rate);
+    const lat = Number.isFinite(Number(req.body?.lat)) ? Number(req.body?.lat) : Number(existing.lat);
+    const lng = Number.isFinite(Number(req.body?.lng)) ? Number(req.body?.lng) : Number(existing.lng);
+
+    sqlite
+      .prepare(
+        `UPDATE seekers
+         SET name = ?, role = ?, trade = ?, experience = ?, reference = ?, location = ?, avatar = ?, rate = ?, lat = ?, lng = ?
+         WHERE id = ?`
+      )
+      .run(name, role, trade, experience, reference, location, avatar, rate, lat, lng, req.params.id);
+
+    broadcastSync('seekers', authUser.uid);
+    const updated = sqlite.prepare('SELECT * FROM seekers WHERE id = ?').get(req.params.id) as Record<string, unknown>;
+    res.json({ item: mapSeekerRow(updated) });
+  });
+
+  // Delete Seeker Profile (Owner Only)
+  app.delete('/api/seekers/:id', requireAuth, (req: AuthenticatedRequest, res) => {
+    const authUser = req.authUser!;
+    const existing = sqlite.prepare('SELECT * FROM seekers WHERE id = ?').get(req.params.id) as Record<string, unknown> | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Seeker profile not found.' });
+      return;
+    }
+    if (existing.uid !== authUser.uid) {
+      res.status(403).json({ error: 'You can only delete your own seeker profile.' });
+      return;
+    }
+
+    sqlite.prepare('DELETE FROM seekers WHERE id = ?').run(req.params.id);
+    broadcastSync('seekers', authUser.uid);
+    res.json({ ok: true, deletedId: req.params.id });
+  });
+
+  // Post Gig
+  app.post('/api/gigs', requireAuth, (req: AuthenticatedRequest, res) => {
+    const authUser = req.authUser!;
+    const title = clampString(req.body?.title, 150);
+    const company = clampString(req.body?.company, 100);
+    const pay = Number(req.body?.pay) || 50;
+    const location = clampString(req.body?.location, 100) || 'Local Area';
+    const experienceNeeded = clampString(req.body?.experienceNeeded, 300);
+    const experienceYears = clampString(req.body?.experienceYears, 40);
+    const scheduleType = req.body?.scheduleType === 'scheduled' ? 'scheduled' : 'immediately';
+    const gigDate = scheduleType === 'scheduled' ? clampString(req.body?.gigDate, 20) : '';
+    const gigTime = scheduleType === 'scheduled' ? clampString(req.body?.gigTime, 20) : '';
+    const lat = Number.isFinite(Number(req.body?.lat)) ? Number(req.body?.lat) : 40.7128;
+    const lng = Number.isFinite(Number(req.body?.lng)) ? Number(req.body?.lng) : -74.0060;
+    const ownerName = clampString(req.body?.ownerName, 100) || authUser.name || authUser.email.split('@')[0] || company;
+    let ownerAvatar = safeImageDataOrUrl(req.body?.ownerAvatar) || '';
+    if (!ownerAvatar) {
+      const verifAvatarRow = sqlite
+        .prepare('SELECT selfieUrl FROM verifications WHERE uid = ? ORDER BY createdAt DESC LIMIT 1')
+        .get(authUser.uid) as { selfieUrl?: string } | undefined;
+      ownerAvatar = safeImageDataOrUrl(verifAvatarRow?.selfieUrl) || '';
+    }
+
+    if (!title || !company) {
+      res.status(400).json({ error: 'Gig title and poster/company are required.' });
+      return;
+    }
+    if (!experienceNeeded) {
+      res.status(400).json({ error: 'Experience needed is required.' });
+      return;
+    }
+    if (scheduleType === 'scheduled' && (!gigDate || !gigTime)) {
+      res.status(400).json({ error: 'Please select a date and time for a scheduled gig, or choose Immediately.' });
+      return;
+    }
+
+    const id = crypto.randomUUID();
+    const createdAt = new Date().toISOString();
+    sqlite
+      .prepare(
+        `INSERT INTO gigs (
+          id, title, company, pay, location, experienceNeeded, experienceYears,
+          scheduleType, gigDate, gigTime, lat, lng, ownerName, ownerAvatar, status, uid, createdAt
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)`
+      )
+      .run(
+        id,
+        title,
+        company,
+        pay,
+        location,
+        experienceNeeded,
+        experienceYears,
+        scheduleType,
+        gigDate,
+        gigTime,
+        lat,
+        lng,
+        ownerName,
+        ownerAvatar,
+        authUser.uid,
+        createdAt
+      );
+
+    broadcastSync('gigs', authUser.uid);
+    res.status(201).json({
+      item: {
+        id,
+        title,
+        company,
+        pay,
+        location,
+        experienceNeeded,
+        experienceYears,
+        scheduleType,
+        gigDate,
+        gigTime,
+        lat,
+        lng,
+        ownerName,
+        ownerAvatar,
+        status: 'open',
+        uid: authUser.uid,
+        createdAt,
+      },
+    });
+  });
+
+  // Edit Gig (Owner Only)
+  app.patch('/api/gigs/:id', requireAuth, (req: AuthenticatedRequest, res) => {
+    const authUser = req.authUser!;
+    const existing = sqlite.prepare('SELECT * FROM gigs WHERE id = ?').get(req.params.id) as Record<string, unknown> | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Gig not found.' });
+      return;
+    }
+    if (existing.uid !== authUser.uid) {
+      res.status(403).json({ error: 'You can only edit your own gig.' });
+      return;
+    }
+
+    const title = clampString(req.body?.title, 150) || String(existing.title);
+    const company = clampString(req.body?.company, 100) || String(existing.company);
+    const pay = Number.isFinite(Number(req.body?.pay)) ? Number(req.body?.pay) : Number(existing.pay);
+    const location = clampString(req.body?.location, 100) || String(existing.location);
+    const experienceNeeded = clampString(req.body?.experienceNeeded, 300) || String(existing.experienceNeeded || '');
+    const experienceYears = clampString(req.body?.experienceYears, 40) || String(existing.experienceYears || '');
+    const scheduleType = req.body?.scheduleType === 'scheduled' ? 'scheduled' : req.body?.scheduleType === 'immediately' ? 'immediately' : String(existing.scheduleType || 'immediately');
+    const gigDate = scheduleType === 'scheduled' ? clampString(req.body?.gigDate, 20) : '';
+    const gigTime = scheduleType === 'scheduled' ? clampString(req.body?.gigTime, 20) : '';
+    const lat = Number.isFinite(Number(req.body?.lat)) ? Number(req.body?.lat) : Number(existing.lat);
+    const lng = Number.isFinite(Number(req.body?.lng)) ? Number(req.body?.lng) : Number(existing.lng);
+
+    sqlite
+      .prepare(
+        `UPDATE gigs
+         SET title = ?, company = ?, pay = ?, location = ?, experienceNeeded = ?, experienceYears = ?,
+             scheduleType = ?, gigDate = ?, gigTime = ?, lat = ?, lng = ?
+         WHERE id = ?`
+      )
+      .run(title, company, pay, location, experienceNeeded, experienceYears, scheduleType, gigDate, gigTime, lat, lng, req.params.id);
+
+    broadcastSync('gigs', authUser.uid);
+    const updated = sqlite.prepare('SELECT * FROM gigs WHERE id = ?').get(req.params.id) as Record<string, unknown>;
+    res.json({ item: updated });
+  });
+
+  // Delete Gig (Owner Only)
+  app.delete('/api/gigs/:id', requireAuth, (req: AuthenticatedRequest, res) => {
+    const authUser = req.authUser!;
+    const existing = sqlite.prepare('SELECT * FROM gigs WHERE id = ?').get(req.params.id) as Record<string, unknown> | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Gig not found.' });
+      return;
+    }
+    if (existing.uid !== authUser.uid) {
+      res.status(403).json({ error: 'You can only delete your own gig.' });
+      return;
+    }
+
+    sqlite.prepare('DELETE FROM gigs WHERE id = ?').run(req.params.id);
+    sqlite
+      .prepare("UPDATE gig_applications SET status = 'cancelled', cancelReason = 'Gig was removed by owner', cancelledAt = ? WHERE gigId = ? AND status = 'waiting'")
+      .run(new Date().toISOString(), req.params.id);
+
+    broadcastSync('gigs', authUser.uid);
+    broadcastSync('gig_applications', authUser.uid);
+    res.json({ ok: true, deletedId: req.params.id });
+  });
+
+  // Post Marketplace Item
+  app.post('/api/marketplace', requireAuth, (req: AuthenticatedRequest, res) => {
+    const authUser = req.authUser!;
+    const title = clampString(req.body?.title, 150);
+    const price = Number(req.body?.price);
+    const category = clampString(req.body?.category, 50) || 'General';
+    const location = clampString(req.body?.location, 100) || 'Local';
+    const description = clampString(req.body?.description, 500);
+    const lat = Number.isFinite(Number(req.body?.lat)) ? Number(req.body?.lat) : 40.7128;
+    const lng = Number.isFinite(Number(req.body?.lng)) ? Number(req.body?.lng) : -74.0060;
+    const ownerName = clampString(req.body?.ownerName, 100) || authUser.name || authUser.email.split('@')[0] || 'Seller';
+    const defaultMarketImage = 'https://images.unsplash.com/photo-1526738549149-8e07eca6c147?w=600&h=600&fit=crop';
+    const rawImages = Array.isArray(req.body?.images) ? req.body.images : [];
+    const uploadedImages = rawImages
+      .map((img: unknown) => safeImageDataOrUrl(img))
+      .filter(Boolean)
+      .slice(0, 4);
+    const singleFallback = safeImageDataOrUrl(req.body?.image);
+    const images = uploadedImages.length > 0 ? uploadedImages : [singleFallback || defaultMarketImage];
+    const image = images[0];
+    let ownerAvatar = safeImageDataOrUrl(req.body?.ownerAvatar) || '';
+    if (!ownerAvatar) {
+      const verifAvatarRow = sqlite
+        .prepare('SELECT selfieUrl FROM verifications WHERE uid = ? ORDER BY createdAt DESC LIMIT 1')
+        .get(authUser.uid) as { selfieUrl?: string } | undefined;
+      ownerAvatar = safeImageDataOrUrl(verifAvatarRow?.selfieUrl) || '';
+    }
+
+    if (!title || !Number.isFinite(price) || price < 0) {
+      res.status(400).json({ error: 'Valid item title and price are required.' });
+      return;
+    }
+
+    const id = crypto.randomUUID();
+    const createdAt = new Date().toISOString();
+    sqlite
+      .prepare(
+        `INSERT INTO marketplace (id, title, price, location, image, images, category, description, lat, lng, ownerName, ownerAvatar, status, uid, createdAt)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'available', ?, ?)`
+      )
+      .run(id, title, price, location, image, JSON.stringify(images), category, description, lat, lng, ownerName, ownerAvatar, authUser.uid, createdAt);
+
+    broadcastSync('marketplace', authUser.uid);
+    res.status(201).json({
+      item: {
+        id,
+        title,
+        price,
+        location,
+        image,
+        images,
+        category,
+        description,
+        lat,
+        lng,
+        ownerName,
+        ownerAvatar,
+        status: 'available',
+        uid: authUser.uid,
+        createdAt,
+      },
+    });
+  });
+
+  // Edit Marketplace Item (Owner Only)
+  app.patch('/api/marketplace/:id', requireAuth, (req: AuthenticatedRequest, res) => {
+    const authUser = req.authUser!;
+    const existing = sqlite.prepare('SELECT * FROM marketplace WHERE id = ?').get(req.params.id) as Record<string, unknown> | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Marketplace item not found.' });
+      return;
+    }
+    if (existing.uid !== authUser.uid) {
+      res.status(403).json({ error: 'You can only edit your own listing.' });
+      return;
+    }
+
+    const title = clampString(req.body?.title, 150) || String(existing.title);
+    const price = Number.isFinite(Number(req.body?.price)) ? Number(req.body?.price) : Number(existing.price);
+    const category = clampString(req.body?.category, 50) || String(existing.category || 'General');
+    const location = clampString(req.body?.location, 100) || String(existing.location || 'Local');
+    const description = typeof req.body?.description === 'string' ? clampString(req.body.description, 500) : String(existing.description || '');
+    const lat = Number.isFinite(Number(req.body?.lat)) ? Number(req.body?.lat) : Number(existing.lat);
+    const lng = Number.isFinite(Number(req.body?.lng)) ? Number(req.body?.lng) : Number(existing.lng);
+
+    let images: string[] = [];
+    if (Array.isArray(req.body?.images)) {
+      images = req.body.images
+        .map((img: unknown) => safeImageDataOrUrl(img))
+        .filter(Boolean)
+        .slice(0, 4);
+    }
+    if (images.length === 0) {
+      const fallback = safeImageDataOrUrl(req.body?.image);
+      if (fallback) {
+        images = [fallback];
+      } else {
+        const mapped = mapMarketplaceRow(existing);
+        images = (mapped.images as string[]) || [String(existing.image)];
+      }
+    }
+    const image = images[0] || String(existing.image);
+
+    sqlite
+      .prepare(
+        `UPDATE marketplace
+         SET title = ?, price = ?, category = ?, location = ?, description = ?, lat = ?, lng = ?, image = ?, images = ?
+         WHERE id = ?`
+      )
+      .run(title, price, category, location, description, lat, lng, image, JSON.stringify(images), req.params.id);
+
+    broadcastSync('marketplace', authUser.uid);
+    const updated = sqlite.prepare('SELECT * FROM marketplace WHERE id = ?').get(req.params.id) as Record<string, unknown>;
+    res.json({ item: mapMarketplaceRow(updated) });
+  });
+
+  // Delete Marketplace Item (Owner Only)
+  app.delete('/api/marketplace/:id', requireAuth, (req: AuthenticatedRequest, res) => {
+    const authUser = req.authUser!;
+    const existing = sqlite.prepare('SELECT * FROM marketplace WHERE id = ?').get(req.params.id) as Record<string, unknown> | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Marketplace item not found.' });
+      return;
+    }
+    if (existing.uid !== authUser.uid) {
+      res.status(403).json({ error: 'You can only delete your own listing.' });
+      return;
+    }
+
+    sqlite.prepare('DELETE FROM marketplace WHERE id = ?').run(req.params.id);
+    sqlite
+      .prepare("UPDATE marketplace_orders SET status = 'cancelled', cancelReason = 'Listing was removed by seller', cancelledAt = ? WHERE itemId = ? AND status = 'waiting'")
+      .run(new Date().toISOString(), req.params.id);
+
+    broadcastSync('marketplace', authUser.uid);
+    broadcastSync('marketplace_orders', authUser.uid);
+    res.json({ ok: true, deletedId: req.params.id });
+  });
+
+  // Post Referral
+  app.post('/api/referrals', requireAuth, (req: AuthenticatedRequest, res) => {
+    const authUser = req.authUser!;
+    const title = clampString(req.body?.title, 150);
+    const reward = Number(req.body?.reward) || 20;
+    const code = clampString(req.body?.code, 50) || `MAP-${Math.floor(1000 + Math.random() * 9000)}`;
+
+    if (!title) {
+      res.status(400).json({ error: 'Referral program title is required.' });
+      return;
+    }
+
+    const id = crypto.randomUUID();
+    const createdAt = new Date().toISOString();
+    sqlite
+      .prepare(
+        `INSERT INTO referrals (id, title, reward, code, uid, createdAt)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      )
+      .run(id, title, reward, code, authUser.uid, createdAt);
+
+    broadcastSync('referrals', authUser.uid);
+    res.status(201).json({ item: { id, title, reward, code, uid: authUser.uid, createdAt } });
+  });
+
+  // Hire Requests (scoped strictly to the signed-in owner or seeker)
+  app.get('/api/hire-requests', requireAuth, (req: AuthenticatedRequest, res) => {
+    const authUser = req.authUser!;
+    const rows = sqlite
+      .prepare('SELECT * FROM hire_requests WHERE ownerUid = ? OR seekerUid = ? ORDER BY createdAt DESC')
+      .all(authUser.uid, authUser.uid) as Record<string, unknown>[];
+    res.json({ items: rows.map(mapHireRow) });
+  });
+
+  app.post('/api/hire-requests', requireAuth, (req: AuthenticatedRequest, res) => {
+    const authUser = req.authUser!;
+    const seekerId = clampString(req.body?.seekerId, 120);
+    const seekerRow = sqlite.prepare('SELECT * FROM seekers WHERE id = ?').get(seekerId) as Record<string, unknown> | undefined;
+    if (!seekerRow) {
+      res.status(404).json({ error: 'Selected Seeker was not found.' });
+      return;
+    }
+    const seekerUid = String(seekerRow.uid || '');
+    if (seekerUid === authUser.uid) {
+      res.status(400).json({ error: 'You cannot hire yourself.' });
+      return;
+    }
+
+    const destLat = Number(req.body?.destLat);
+    const destLng = Number(req.body?.destLng);
+    if (!Number.isFinite(destLat) || !Number.isFinite(destLng)) {
+      res.status(400).json({ error: 'Valid destination coordinates are required.' });
+      return;
+    }
+
+    const ownerName = clampString(req.body?.ownerName, 100) || authUser.name || authUser.email.split('@')[0] || 'Gig Owner';
+    const ownerEmail = authUser.email || clampString(req.body?.ownerEmail, 160);
+    const ownerAvatar = safeImageDataOrUrl(req.body?.ownerAvatar) || '';
+    const ownerVerifRow = sqlite
+      .prepare("SELECT status FROM verifications WHERE uid = ? AND status = 'approved' LIMIT 1")
+      .get(authUser.uid) as Record<string, unknown> | undefined;
+    const ownerVerified = authUser.email === ADMIN_EMAIL || Boolean(ownerVerifRow) ? 1 : 0;
+    const ownerNotes = clampString(req.body?.ownerNotes, 300);
+    const destLabel = clampString(req.body?.destLabel, 120) || ownerName;
+
+    const id = crypto.randomUUID();
+    const createdAt = new Date().toISOString();
+    const seekerLat = Number(seekerRow.lat ?? destLat + 0.008);
+    const seekerLng = Number(seekerRow.lng ?? destLng + 0.008);
+
+    sqlite
+      .prepare(
+        `INSERT INTO hire_requests (
+          id, seekerId, seekerUid, seekerName, seekerAvatar, seekerTrade, seekerLat, seekerLng, rate,
+          ownerUid, ownerName, ownerEmail, ownerAvatar, ownerVerified, ownerNotes,
+          destLat, destLng, destLabel, status, seekerAcknowledged, createdAt
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'waiting', 0, ?)`
+      )
+      .run(
+        id,
+        seekerId,
+        seekerUid,
+        String(seekerRow.name),
+        String(seekerRow.avatar),
+        String(seekerRow.trade || seekerRow.role),
+        seekerLat,
+        seekerLng,
+        Number(seekerRow.rate),
+        authUser.uid,
+        ownerName,
+        ownerEmail,
+        ownerAvatar,
+        ownerVerified,
+        ownerNotes,
+        destLat,
+        destLng,
+        destLabel,
+        createdAt
+      );
+
+    broadcastSync('hire_requests', authUser.uid);
+    const createdRow = sqlite.prepare('SELECT * FROM hire_requests WHERE id = ?').get(id) as Record<string, unknown>;
+    res.status(201).json({ item: mapHireRow(createdRow) });
+  });
+
+  app.patch('/api/hire-requests/:id', requireAuth, (req: AuthenticatedRequest, res) => {
+    const authUser = req.authUser!;
+    const existing = sqlite.prepare('SELECT * FROM hire_requests WHERE id = ?').get(req.params.id) as Record<string, unknown> | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Hire request not found.' });
+      return;
+    }
+    const isOwner = existing.ownerUid === authUser.uid;
+    const isSeeker = existing.seekerUid === authUser.uid;
+    if (!isOwner && !isSeeker) {
+      res.status(403).json({ error: 'Not authorized to modify this hire request.' });
+      return;
+    }
+
+    const body = req.body || {};
+    let touchSeekers = false;
+
+    if (body.status === 'accepted') {
+      if (!isSeeker) {
+        res.status(403).json({ error: 'Only the Seeker can accept this request.' });
+        return;
+      }
+      const sLat = Number.isFinite(Number(body.seekerLat)) ? Number(body.seekerLat) : Number(existing.seekerLat);
+      const sLng = Number.isFinite(Number(body.seekerLng)) ? Number(body.seekerLng) : Number(existing.seekerLng);
+      sqlite
+        .prepare("UPDATE hire_requests SET status = 'accepted', acceptedAt = ?, seekerLat = ?, seekerLng = ? WHERE id = ?")
+        .run(new Date().toISOString(), sLat, sLng, req.params.id);
+    } else if (body.status === 'declined') {
+      if (!isSeeker) {
+        res.status(403).json({ error: 'Only the Seeker can decline this request.' });
+        return;
+      }
+      sqlite.prepare("UPDATE hire_requests SET status = 'declined' WHERE id = ?").run(req.params.id);
+    } else if (body.status === 'cancelled') {
+      const reason = clampString(body.cancelReason, 300);
+      if (existing.status === 'accepted' && reason.length < 3) {
+        res.status(400).json({ error: 'A cancellation reason is required to cancel navigation.' });
+        return;
+      }
+      const actorRole = isOwner ? 'owner' : 'seeker';
+      const actorName =
+        clampString(body.cancelledByName, 100) ||
+        authUser.name ||
+        authUser.email.split('@')[0] ||
+        (isOwner ? String(existing.ownerName) : String(existing.seekerName));
+      sqlite
+        .prepare(
+          `UPDATE hire_requests
+           SET status = 'cancelled', cancelReason = ?, cancelledByUid = ?, cancelledByName = ?, cancelledByRole = ?, cancelAcknowledged = 0, cancelledAt = ?
+           WHERE id = ?`
+        )
+        .run(reason, authUser.uid, actorName, actorRole, new Date().toISOString(), req.params.id);
+    } else if (body.status === 'completed') {
+      if (!isOwner) {
+        res.status(403).json({ error: 'Only the Gig Owner can mark a gig completed and rate the Seeker.' });
+        return;
+      }
+      const ratingVal = Number(body.rating);
+      if (!Number.isFinite(ratingVal) || ratingVal < 1 || ratingVal > 5) {
+        res.status(400).json({ error: 'Rating must be between 1 and 5 stars.' });
+        return;
+      }
+      sqlite
+        .prepare(
+          `UPDATE hire_requests
+           SET status = 'completed', rating = ?, seekerAcknowledged = 0, completedAt = ?
+           WHERE id = ?`
+        )
+        .run(ratingVal, new Date().toISOString(), req.params.id);
+
+      const seekerRow = sqlite.prepare('SELECT rating, ratingCount FROM seekers WHERE id = ?').get(String(existing.seekerId)) as
+        | { rating: number; ratingCount: number }
+        | undefined;
+      if (seekerRow) {
+        const prevCount = Number(seekerRow.ratingCount || 0);
+        const prevAvg = Number(seekerRow.rating || 5);
+        const nextCount = prevCount + 1;
+        const nextAvg = Number(((prevAvg * prevCount + ratingVal) / nextCount).toFixed(1));
+        sqlite
+          .prepare('UPDATE seekers SET rating = ?, ratingCount = ? WHERE id = ?')
+          .run(nextAvg, nextCount, String(existing.seekerId));
+        touchSeekers = true;
+      }
+    } else if (body.seekerAcknowledged === true) {
+      if (!isSeeker) {
+        res.status(403).json({ error: 'Only the Seeker can acknowledge completion.' });
+        return;
+      }
+      sqlite.prepare('UPDATE hire_requests SET seekerAcknowledged = 1 WHERE id = ?').run(req.params.id);
+    } else if (body.cancelAcknowledged === true) {
+      if (existing.cancelledByUid === authUser.uid) {
+        res.status(403).json({ error: 'Only the recipient can acknowledge cancellation.' });
+        return;
+      }
+      sqlite.prepare('UPDATE hire_requests SET cancelAcknowledged = 1 WHERE id = ?').run(req.params.id);
+    } else if (Number.isFinite(Number(body.seekerLat)) && Number.isFinite(Number(body.seekerLng))) {
+      if (!isSeeker || existing.status !== 'accepted') {
+        res.status(403).json({ error: 'Only active Seeker can update live route coordinates.' });
+        return;
+      }
+      sqlite
+        .prepare('UPDATE hire_requests SET seekerLat = ?, seekerLng = ? WHERE id = ?')
+        .run(Number(body.seekerLat), Number(body.seekerLng), req.params.id);
+    } else {
+      res.status(400).json({ error: 'No valid update fields supplied.' });
+      return;
+    }
+
+    broadcastSync('hire_requests', authUser.uid);
+    if (touchSeekers) {
+      broadcastSync('seekers', authUser.uid);
+    }
+    const updatedRow = sqlite.prepare('SELECT * FROM hire_requests WHERE id = ?').get(req.params.id) as Record<string, unknown>;
+    res.json({ item: mapHireRow(updatedRow) });
+  });
+
+  // Gig Applications (mirrors Seeker hire requests, scoped to Gig Owner or Applicant)
+  app.get('/api/gig-applications', requireAuth, (req: AuthenticatedRequest, res) => {
+    const authUser = req.authUser!;
+    const rows = sqlite
+      .prepare('SELECT * FROM gig_applications WHERE ownerUid = ? OR applicantUid = ? ORDER BY createdAt DESC')
+      .all(authUser.uid, authUser.uid) as Record<string, unknown>[];
+    res.json({ items: rows.map(mapGigApplicationRow) });
+  });
+
+  app.post('/api/gig-applications', requireAuth, (req: AuthenticatedRequest, res) => {
+    const authUser = req.authUser!;
+    const gigId = clampString(req.body?.gigId, 120);
+    if (!gigId) {
+      res.status(400).json({ error: 'Gig ID is required.' });
+      return;
+    }
+    const gigRow = sqlite.prepare('SELECT * FROM gigs WHERE id = ?').get(gigId) as Record<string, unknown> | undefined;
+    if (!gigRow) {
+      res.status(404).json({ error: 'Selected Gig was not found.' });
+      return;
+    }
+    const ownerUid = String(gigRow.uid || '');
+    if (ownerUid && ownerUid === authUser.uid) {
+      res.status(400).json({ error: 'You cannot apply to your own gig.' });
+      return;
+    }
+    if (String(gigRow.status || 'open') !== 'open') {
+      res.status(400).json({ error: 'This gig is no longer accepting applications.' });
+      return;
+    }
+
+    const duplicate = sqlite
+      .prepare("SELECT id FROM gig_applications WHERE gigId = ? AND applicantUid = ? AND status IN ('waiting', 'accepted') LIMIT 1")
+      .get(gigId, authUser.uid);
+    if (duplicate) {
+      res.status(400).json({ error: 'You already have an active application for this gig.' });
+      return;
+    }
+
+    const applicantLat = Number(req.body?.applicantLat);
+    const applicantLng = Number(req.body?.applicantLng);
+    if (!Number.isFinite(applicantLat) || !Number.isFinite(applicantLng)) {
+      res.status(400).json({ error: 'Valid current location coordinates are required.' });
+      return;
+    }
+
+    const applicantName = clampString(req.body?.applicantName, 100) || authUser.name || authUser.email.split('@')[0] || 'Applicant';
+    const applicantEmail = authUser.email || clampString(req.body?.applicantEmail, 160);
+    const applicantAvatar = safeImageDataOrUrl(req.body?.applicantAvatar) || '';
+    const applicantVerifRow = sqlite
+      .prepare("SELECT status FROM verifications WHERE uid = ? AND status = 'approved' LIMIT 1")
+      .get(authUser.uid) as Record<string, unknown> | undefined;
+    const applicantVerified = authUser.email === ADMIN_EMAIL || Boolean(applicantVerifRow) ? 1 : 0;
+    const applicantMessage = clampString(req.body?.applicantMessage, 300);
+    const applicantExperience = clampString(req.body?.applicantExperience, 300);
+
+    const destLat = Number(gigRow.lat ?? 40.7128);
+    const destLng = Number(gigRow.lng ?? -74.0060);
+    const destLabel = String(gigRow.location || gigRow.title || 'Gig Location');
+    const ownerName = String(gigRow.ownerName || gigRow.company || 'Gig Owner');
+    const ownerAvatar = String(gigRow.ownerAvatar || '');
+
+    const id = crypto.randomUUID();
+    const createdAt = new Date().toISOString();
+
+    sqlite
+      .prepare(
+        `INSERT INTO gig_applications (
+          id, gigId, gigTitle, gigCompany, gigPay, gigLocation, gigExperienceNeeded, gigExperienceYears,
+          gigScheduleType, gigDate, gigTime, ownerUid, ownerName, ownerAvatar,
+          applicantUid, applicantName, applicantEmail, applicantAvatar, applicantVerified,
+          applicantMessage, applicantExperience, applicantLat, applicantLng,
+          destLat, destLng, destLabel, status, applicantAcknowledged, createdAt
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'waiting', 0, ?)`
+      )
+      .run(
+        id,
+        gigId,
+        String(gigRow.title),
+        String(gigRow.company),
+        Number(gigRow.pay),
+        String(gigRow.location),
+        String(gigRow.experienceNeeded || ''),
+        String(gigRow.experienceYears || ''),
+        String(gigRow.scheduleType || 'immediately'),
+        String(gigRow.gigDate || ''),
+        String(gigRow.gigTime || ''),
+        ownerUid,
+        ownerName,
+        ownerAvatar,
+        authUser.uid,
+        applicantName,
+        applicantEmail,
+        applicantAvatar,
+        applicantVerified,
+        applicantMessage,
+        applicantExperience,
+        applicantLat,
+        applicantLng,
+        destLat,
+        destLng,
+        destLabel,
+        createdAt
+      );
+
+    broadcastSync('gig_applications', authUser.uid);
+    const createdRow = sqlite.prepare('SELECT * FROM gig_applications WHERE id = ?').get(id) as Record<string, unknown>;
+    res.status(201).json({ item: mapGigApplicationRow(createdRow) });
+  });
+
+  app.patch('/api/gig-applications/:id', requireAuth, (req: AuthenticatedRequest, res) => {
+    const authUser = req.authUser!;
+    const existing = sqlite.prepare('SELECT * FROM gig_applications WHERE id = ?').get(req.params.id) as Record<string, unknown> | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Gig application not found.' });
+      return;
+    }
+    const isOwner = existing.ownerUid === authUser.uid;
+    const isApplicant = existing.applicantUid === authUser.uid;
+    if (!isOwner && !isApplicant) {
+      res.status(403).json({ error: 'Not authorized to modify this gig application.' });
+      return;
+    }
+
+    const body = req.body || {};
+    let touchGigs = false;
+    let touchSeekers = false;
+
+    if (body.status === 'accepted') {
+      if (!isOwner) {
+        res.status(403).json({ error: 'Only the Gig Owner can accept an applicant.' });
+        return;
+      }
+      sqlite
+        .prepare("UPDATE gig_applications SET status = 'accepted', acceptedAt = ? WHERE id = ?")
+        .run(new Date().toISOString(), req.params.id);
+      sqlite
+        .prepare("UPDATE gig_applications SET status = 'declined' WHERE gigId = ? AND id != ? AND status = 'waiting'")
+        .run(String(existing.gigId), req.params.id);
+      sqlite
+        .prepare("UPDATE gigs SET status = 'in_progress' WHERE id = ?")
+        .run(String(existing.gigId));
+      touchGigs = true;
+    } else if (body.status === 'declined') {
+      if (!isOwner) {
+        res.status(403).json({ error: 'Only the Gig Owner can decline an applicant.' });
+        return;
+      }
+      sqlite.prepare("UPDATE gig_applications SET status = 'declined' WHERE id = ?").run(req.params.id);
+    } else if (body.status === 'cancelled') {
+      const reason = clampString(body.cancelReason, 300);
+      if (existing.status === 'accepted' && reason.length < 3) {
+        res.status(400).json({ error: 'A cancellation reason is required to cancel navigation.' });
+        return;
+      }
+      const actorRole = isOwner ? 'owner' : 'applicant';
+      const actorName =
+        clampString(body.cancelledByName, 100) ||
+        authUser.name ||
+        authUser.email.split('@')[0] ||
+        (isOwner ? String(existing.ownerName) : String(existing.applicantName));
+      sqlite
+        .prepare(
+          `UPDATE gig_applications
+           SET status = 'cancelled', cancelReason = ?, cancelledByUid = ?, cancelledByName = ?, cancelledByRole = ?, cancelAcknowledged = 0, cancelledAt = ?
+           WHERE id = ?`
+        )
+        .run(reason, authUser.uid, actorName, actorRole, new Date().toISOString(), req.params.id);
+      if (existing.status === 'accepted') {
+        sqlite.prepare("UPDATE gigs SET status = 'open' WHERE id = ?").run(String(existing.gigId));
+        touchGigs = true;
+      }
+    } else if (body.status === 'completed') {
+      if (!isOwner) {
+        res.status(403).json({ error: 'Only the Gig Owner can mark a gig completed and rate the worker.' });
+        return;
+      }
+      const ratingVal = Number(body.rating);
+      if (!Number.isFinite(ratingVal) || ratingVal < 1 || ratingVal > 5) {
+        res.status(400).json({ error: 'Rating must be between 1 and 5 stars.' });
+        return;
+      }
+      sqlite
+        .prepare(
+          `UPDATE gig_applications
+           SET status = 'completed', rating = ?, applicantAcknowledged = 0, completedAt = ?
+           WHERE id = ?`
+        )
+        .run(ratingVal, new Date().toISOString(), req.params.id);
+      sqlite.prepare("UPDATE gigs SET status = 'completed' WHERE id = ?").run(String(existing.gigId));
+      touchGigs = true;
+
+      // Also update applicant's Seeker rating if they are a registered Seeker
+      const seekerRow = sqlite
+        .prepare('SELECT id, rating, ratingCount FROM seekers WHERE uid = ? LIMIT 1')
+        .get(String(existing.applicantUid)) as { id: string; rating: number; ratingCount: number } | undefined;
+      if (seekerRow) {
+        const prevCount = Number(seekerRow.ratingCount || 0);
+        const prevAvg = Number(seekerRow.rating || 5);
+        const nextCount = prevCount + 1;
+        const nextAvg = Number(((prevAvg * prevCount + ratingVal) / nextCount).toFixed(1));
+        sqlite
+          .prepare('UPDATE seekers SET rating = ?, ratingCount = ? WHERE id = ?')
+          .run(nextAvg, nextCount, seekerRow.id);
+        touchSeekers = true;
+      }
+    } else if (body.applicantAcknowledged === true) {
+      if (!isApplicant) {
+        res.status(403).json({ error: 'Only the Applicant can acknowledge completion.' });
+        return;
+      }
+      sqlite.prepare('UPDATE gig_applications SET applicantAcknowledged = 1 WHERE id = ?').run(req.params.id);
+    } else if (body.cancelAcknowledged === true) {
+      if (existing.cancelledByUid === authUser.uid) {
+        res.status(403).json({ error: 'Only the recipient can acknowledge cancellation.' });
+        return;
+      }
+      sqlite.prepare('UPDATE gig_applications SET cancelAcknowledged = 1 WHERE id = ?').run(req.params.id);
+    } else if (Number.isFinite(Number(body.applicantLat)) && Number.isFinite(Number(body.applicantLng))) {
+      if (!isApplicant || existing.status !== 'accepted') {
+        res.status(403).json({ error: 'Only active Applicant can update live route coordinates.' });
+        return;
+      }
+      sqlite
+        .prepare('UPDATE gig_applications SET applicantLat = ?, applicantLng = ? WHERE id = ?')
+        .run(Number(body.applicantLat), Number(body.applicantLng), req.params.id);
+    } else {
+      res.status(400).json({ error: 'No valid update fields supplied.' });
+      return;
+    }
+
+    broadcastSync('gig_applications', authUser.uid);
+    if (touchGigs) {
+      broadcastSync('gigs', authUser.uid);
+    }
+    if (touchSeekers) {
+      broadcastSync('seekers', authUser.uid);
+    }
+    const updatedRow = sqlite.prepare('SELECT * FROM gig_applications WHERE id = ?').get(req.params.id) as Record<string, unknown>;
+    res.json({ item: mapGigApplicationRow(updatedRow) });
+  });
+
+  // Marketplace View/Buy Meetup Orders (mirrors Seeker hire requests, scoped to Seller or Buyer)
+  app.get('/api/marketplace-orders', requireAuth, (req: AuthenticatedRequest, res) => {
+    const authUser = req.authUser!;
+    const rows = sqlite
+      .prepare('SELECT * FROM marketplace_orders WHERE sellerUid = ? OR buyerUid = ? ORDER BY createdAt DESC')
+      .all(authUser.uid, authUser.uid) as Record<string, unknown>[];
+    res.json({ items: rows.map(mapMarketplaceOrderRow) });
+  });
+
+  app.post('/api/marketplace-orders', requireAuth, (req: AuthenticatedRequest, res) => {
+    const authUser = req.authUser!;
+    const itemId = clampString(req.body?.itemId, 120);
+    if (!itemId) {
+      res.status(400).json({ error: 'Item ID is required.' });
+      return;
+    }
+    const itemRow = sqlite.prepare('SELECT * FROM marketplace WHERE id = ?').get(itemId) as Record<string, unknown> | undefined;
+    if (!itemRow) {
+      res.status(404).json({ error: 'Marketplace item was not found.' });
+      return;
+    }
+    const sellerUid = String(itemRow.uid || '');
+    if (sellerUid && sellerUid === authUser.uid) {
+      res.status(400).json({ error: 'You cannot organize to view or buy your own listing.' });
+      return;
+    }
+    if (String(itemRow.status || 'available') === 'sold') {
+      res.status(400).json({ error: 'This item has already been sold.' });
+      return;
+    }
+
+    const duplicate = sqlite
+      .prepare("SELECT id FROM marketplace_orders WHERE itemId = ? AND buyerUid = ? AND status IN ('waiting', 'accepted') LIMIT 1")
+      .get(itemId, authUser.uid);
+    if (duplicate) {
+      res.status(400).json({ error: 'You already have an active request for this item.' });
+      return;
+    }
+
+    const buyerLat = Number(req.body?.buyerLat);
+    const buyerLng = Number(req.body?.buyerLng);
+    if (!Number.isFinite(buyerLat) || !Number.isFinite(buyerLng)) {
+      res.status(400).json({ error: 'Valid current location coordinates are required.' });
+      return;
+    }
+
+    const intent = req.body?.intent === 'view' ? 'view' : 'buy';
+    const buyerName = clampString(req.body?.buyerName, 100) || authUser.name || authUser.email.split('@')[0] || 'Buyer';
+    const buyerEmail = authUser.email || clampString(req.body?.buyerEmail, 160);
+    let buyerAvatar = safeImageDataOrUrl(req.body?.buyerAvatar) || '';
+    if (!buyerAvatar) {
+      const verifAvatarRow = sqlite
+        .prepare('SELECT selfieUrl FROM verifications WHERE uid = ? ORDER BY createdAt DESC LIMIT 1')
+        .get(authUser.uid) as { selfieUrl?: string } | undefined;
+      buyerAvatar = safeImageDataOrUrl(verifAvatarRow?.selfieUrl) || '';
+    }
+    const buyerVerifRow = sqlite
+      .prepare("SELECT status FROM verifications WHERE uid = ? AND status = 'approved' LIMIT 1")
+      .get(authUser.uid) as Record<string, unknown> | undefined;
+    const buyerVerified = authUser.email === ADMIN_EMAIL || Boolean(buyerVerifRow) ? 1 : 0;
+    const buyerNotes = clampString(req.body?.buyerNotes, 300);
+
+    const sellerLat = Number(itemRow.lat ?? 40.7128);
+    const sellerLng = Number(itemRow.lng ?? -74.0060);
+    const destLat = sellerLat;
+    const destLng = sellerLng;
+    const destLabel = String(itemRow.location || itemRow.title || 'Pickup Location');
+    const sellerName = String(itemRow.ownerName || 'Seller');
+    const sellerAvatar = String(itemRow.ownerAvatar || '');
+
+    const id = crypto.randomUUID();
+    const createdAt = new Date().toISOString();
+
+    sqlite
+      .prepare(
+        `INSERT INTO marketplace_orders (
+          id, itemId, itemTitle, itemPrice, itemCategory, itemLocation, itemImage, intent,
+          sellerUid, sellerName, sellerAvatar, sellerLat, sellerLng,
+          buyerUid, buyerName, buyerEmail, buyerAvatar, buyerVerified, buyerNotes,
+          buyerLat, buyerLng, destLat, destLng, destLabel,
+          status, buyerAcknowledged, createdAt
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'waiting', 0, ?)`
+      )
+      .run(
+        id,
+        itemId,
+        String(itemRow.title),
+        Number(itemRow.price),
+        String(itemRow.category || 'General'),
+        String(itemRow.location || 'Local'),
+        String(itemRow.image),
+        intent,
+        sellerUid,
+        sellerName,
+        sellerAvatar,
+        sellerLat,
+        sellerLng,
+        authUser.uid,
+        buyerName,
+        buyerEmail,
+        buyerAvatar,
+        buyerVerified,
+        buyerNotes,
+        buyerLat,
+        buyerLng,
+        destLat,
+        destLng,
+        destLabel,
+        createdAt
+      );
+
+    broadcastSync('marketplace_orders', authUser.uid);
+    const createdRow = sqlite.prepare('SELECT * FROM marketplace_orders WHERE id = ?').get(id) as Record<string, unknown>;
+    res.status(201).json({ item: mapMarketplaceOrderRow(createdRow) });
+  });
+
+  app.patch('/api/marketplace-orders/:id', requireAuth, (req: AuthenticatedRequest, res) => {
+    const authUser = req.authUser!;
+    const existing = sqlite.prepare('SELECT * FROM marketplace_orders WHERE id = ?').get(req.params.id) as Record<string, unknown> | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Marketplace request not found.' });
+      return;
+    }
+    const isSeller = existing.sellerUid === authUser.uid;
+    const isBuyer = existing.buyerUid === authUser.uid;
+    if (!isSeller && !isBuyer) {
+      res.status(403).json({ error: 'Not authorized to modify this marketplace request.' });
+      return;
+    }
+
+    const body = req.body || {};
+    let touchMarketplace = false;
+
+    if (body.status === 'accepted') {
+      if (!isSeller) {
+        res.status(403).json({ error: 'Only the Seller can accept this request.' });
+        return;
+      }
+      sqlite
+        .prepare("UPDATE marketplace_orders SET status = 'accepted', acceptedAt = ? WHERE id = ?")
+        .run(new Date().toISOString(), req.params.id);
+      sqlite
+        .prepare("UPDATE marketplace SET status = 'reserved' WHERE id = ?")
+        .run(String(existing.itemId));
+      touchMarketplace = true;
+    } else if (body.status === 'declined') {
+      if (!isSeller) {
+        res.status(403).json({ error: 'Only the Seller can decline this request.' });
+        return;
+      }
+      sqlite.prepare("UPDATE marketplace_orders SET status = 'declined' WHERE id = ?").run(req.params.id);
+    } else if (body.status === 'cancelled') {
+      const reason = clampString(body.cancelReason, 300);
+      if (existing.status === 'accepted' && reason.length < 3) {
+        res.status(400).json({ error: 'A cancellation reason is required to cancel navigation.' });
+        return;
+      }
+      const actorRole = isSeller ? 'seller' : 'buyer';
+      const actorName =
+        clampString(body.cancelledByName, 100) ||
+        authUser.name ||
+        authUser.email.split('@')[0] ||
+        (isSeller ? String(existing.sellerName) : String(existing.buyerName));
+      sqlite
+        .prepare(
+          `UPDATE marketplace_orders
+           SET status = 'cancelled', cancelReason = ?, cancelledByUid = ?, cancelledByName = ?, cancelledByRole = ?, cancelAcknowledged = 0, cancelledAt = ?
+           WHERE id = ?`
+        )
+        .run(reason, authUser.uid, actorName, actorRole, new Date().toISOString(), req.params.id);
+      if (existing.status === 'accepted') {
+        sqlite.prepare("UPDATE marketplace SET status = 'available' WHERE id = ? AND status = 'reserved'").run(String(existing.itemId));
+        touchMarketplace = true;
+      }
+    } else if (body.status === 'completed') {
+      if (!isSeller) {
+        res.status(403).json({ error: 'Only the Seller can mark this meetup completed and give a star rating.' });
+        return;
+      }
+      const ratingVal = Number(body.rating);
+      if (!Number.isFinite(ratingVal) || ratingVal < 1 || ratingVal > 5) {
+        res.status(400).json({ error: 'Rating must be between 1 and 5 stars.' });
+        return;
+      }
+      sqlite
+        .prepare(
+          `UPDATE marketplace_orders
+           SET status = 'completed', rating = ?, buyerAcknowledged = 0, completedAt = ?
+           WHERE id = ?`
+        )
+        .run(ratingVal, new Date().toISOString(), req.params.id);
+      const nextItemStatus = body.markSold === true || (body.markSold !== false && existing.intent === 'buy') ? 'sold' : 'available';
+      sqlite.prepare('UPDATE marketplace SET status = ? WHERE id = ?').run(nextItemStatus, String(existing.itemId));
+      touchMarketplace = true;
+    } else if (body.buyerAcknowledged === true) {
+      if (!isBuyer) {
+        res.status(403).json({ error: 'Only the Buyer can acknowledge completion.' });
+        return;
+      }
+      sqlite.prepare('UPDATE marketplace_orders SET buyerAcknowledged = 1 WHERE id = ?').run(req.params.id);
+    } else if (body.cancelAcknowledged === true) {
+      if (existing.cancelledByUid === authUser.uid) {
+        res.status(403).json({ error: 'Only the recipient can acknowledge cancellation.' });
+        return;
+      }
+      sqlite.prepare('UPDATE marketplace_orders SET cancelAcknowledged = 1 WHERE id = ?').run(req.params.id);
+    } else if (Number.isFinite(Number(body.buyerLat)) && Number.isFinite(Number(body.buyerLng))) {
+      if (!isBuyer || existing.status !== 'accepted') {
+        res.status(403).json({ error: 'Only active Buyer can update live route coordinates.' });
+        return;
+      }
+      sqlite
+        .prepare('UPDATE marketplace_orders SET buyerLat = ?, buyerLng = ? WHERE id = ?')
+        .run(Number(body.buyerLat), Number(body.buyerLng), req.params.id);
+    } else {
+      res.status(400).json({ error: 'No valid update fields supplied.' });
+      return;
+    }
+
+    broadcastSync('marketplace_orders', authUser.uid);
+    if (touchMarketplace) {
+      broadcastSync('marketplace', authUser.uid);
+    }
+    const updatedRow = sqlite.prepare('SELECT * FROM marketplace_orders WHERE id = ?').get(req.params.id) as Record<string, unknown>;
+    res.json({ item: mapMarketplaceOrderRow(updatedRow) });
+  });
+
+  // Vite dev middleware or production static serving
+  if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.resolve(distDir, 'index.html'));
+    });
+  }
+
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`MapSphere server listening on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer();

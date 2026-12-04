@@ -1,0 +1,30 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /seekers/{seekerId} {
+      allow read, write: if true;
+    }
+    match /referrals/{referralId} {
+      allow read, write: if true;
+    }
+    match /gigs/{gigId} {
+      allow read, write: if true;
+    }
+    match /marketplace/{itemId} {
+      allow read, write: if true;
+    }
+    match /verifications/{verifId} {
+      allow read, write: if true;
+    }
+    match /hire_requests/{requestId} {
+      allow read: if request.auth != null;
+      allow create: if request.auth != null
+        && request.resource.data.ownerUid == request.auth.uid
+        && request.resource.data.seekerUid != request.auth.uid;
+      allow update, delete: if request.auth != null;
+    }
+    match /test/{docId} {
+      allow read: if true;
+    }
+  }
+}

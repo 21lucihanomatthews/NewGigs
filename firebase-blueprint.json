@@ -1,0 +1,154 @@
+{
+  "entities": {
+    "Seeker": {
+      "title": "Seeker",
+      "description": "A registered service seeker with work trade, experience, references, and map location.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string", "maxLength": 100 },
+        "role": { "type": "string", "maxLength": 100 },
+        "trade": { "type": "string", "maxLength": 100 },
+        "experience": { "type": "string", "maxLength": 1000 },
+        "reference": { "type": "string", "maxLength": 500 },
+        "location": { "type": "string", "maxLength": 100 },
+        "avatar": { "type": "string", "maxLength": 1000000 },
+        "rate": { "type": "number" },
+        "rating": { "type": "number" },
+        "ratingCount": { "type": "number" },
+        "lat": { "type": "number" },
+        "lng": { "type": "number" },
+        "isOnline": { "type": "boolean" },
+        "uid": { "type": "string" },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["id", "name", "role", "trade", "experience", "reference", "rate", "uid"]
+    },
+    "HireRequest": {
+      "title": "HireRequest",
+      "description": "Real-time hire workflow between gig owner and seeker including acceptance, navigation destination, completion, and star rating.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "seekerId": { "type": "string" },
+        "seekerUid": { "type": "string" },
+        "seekerName": { "type": "string" },
+        "seekerAvatar": { "type": "string" },
+        "seekerTrade": { "type": "string" },
+        "seekerLat": { "type": "number" },
+        "seekerLng": { "type": "number" },
+        "rate": { "type": "number" },
+        "ownerUid": { "type": "string" },
+        "ownerName": { "type": "string" },
+        "ownerEmail": { "type": "string" },
+        "ownerAvatar": { "type": "string", "maxLength": 1000000 },
+        "ownerVerified": { "type": "boolean" },
+        "ownerNotes": { "type": "string", "maxLength": 300 },
+        "destLat": { "type": "number" },
+        "destLng": { "type": "number" },
+        "destLabel": { "type": "string" },
+        "status": { "type": "string", "enum": ["waiting", "accepted", "completed", "declined", "cancelled"] },
+        "rating": { "type": "number" },
+        "seekerAcknowledged": { "type": "boolean" },
+        "cancelReason": { "type": "string", "maxLength": 300 },
+        "cancelledByUid": { "type": "string" },
+        "cancelledByName": { "type": "string" },
+        "cancelledByRole": { "type": "string", "enum": ["owner", "seeker"] },
+        "cancelAcknowledged": { "type": "boolean" },
+        "createdAt": { "type": "string" },
+        "acceptedAt": { "type": "string" },
+        "completedAt": { "type": "string" },
+        "cancelledAt": { "type": "string" }
+      },
+      "required": ["id", "seekerId", "seekerUid", "ownerUid", "status", "destLat", "destLng"]
+    },
+    "Referral": {
+      "title": "Referral",
+      "description": "Referral reward code.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "title": { "type": "string", "maxLength": 150 },
+        "reward": { "type": "number" },
+        "code": { "type": "string", "maxLength": 50 },
+        "uid": { "type": "string" },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["id", "title", "reward", "code", "uid"]
+    },
+    "Gig": {
+      "title": "Gig",
+      "description": "Local or remote gig posting.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "title": { "type": "string", "maxLength": 150 },
+        "company": { "type": "string", "maxLength": 100 },
+        "pay": { "type": "number" },
+        "location": { "type": "string", "maxLength": 100 },
+        "uid": { "type": "string" },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["id", "title", "company", "pay", "uid"]
+    },
+    "MarketplaceItem": {
+      "title": "MarketplaceItem",
+      "description": "Item listed in the marketplace.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "title": { "type": "string", "maxLength": 150 },
+        "price": { "type": "number" },
+        "location": { "type": "string", "maxLength": 100 },
+        "image": { "type": "string", "maxLength": 500 },
+        "category": { "type": "string", "maxLength": 50 },
+        "uid": { "type": "string" },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["id", "title", "price", "uid"]
+    },
+    "VerificationSubmission": {
+      "title": "VerificationSubmission",
+      "description": "User identity verification submission.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "uid": { "type": "string" },
+        "email": { "type": "string" },
+        "idType": { "type": "string" },
+        "selfieUrl": { "type": "string" },
+        "frontIdUrl": { "type": "string" },
+        "backIdUrl": { "type": "string" },
+        "status": { "type": "string" },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["id", "uid", "email", "status"]
+    }
+  },
+  "firestore": {
+    "/seekers/{seekerId}": {
+      "schema": { "$ref": "#/entities/Seeker" },
+      "description": "Registered seekers visible on the map and in the Seekers directory."
+    },
+    "/hire_requests/{requestId}": {
+      "schema": { "$ref": "#/entities/HireRequest" },
+      "description": "Active and completed hire requests between gig owners and seekers."
+    },
+    "/referrals/{referralId}": {
+      "schema": { "$ref": "#/entities/Referral" },
+      "description": "Referral programs."
+    },
+    "/gigs/{gigId}": {
+      "schema": { "$ref": "#/entities/Gig" },
+      "description": "Posted gigs."
+    },
+    "/marketplace/{itemId}": {
+      "schema": { "$ref": "#/entities/MarketplaceItem" },
+      "description": "Marketplace listings."
+    },
+    "/verifications/{verifId}": {
+      "schema": { "$ref": "#/entities/VerificationSubmission" },
+      "description": "Identity verification submissions."
+    }
+  }
+}
