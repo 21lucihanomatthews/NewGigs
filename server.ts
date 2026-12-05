@@ -1035,7 +1035,7 @@ async function startServer() {
     const ownerEmail = authUser.email || clampString(req.body?.ownerEmail, 160);
     const ownerAvatar = safeImageDataOrUrl(req.body?.ownerAvatar) || '';
     const ownerVerifRow = sqlite
-      .prepare("SELECT status FROM verifications WHERE uid = ? AND status = 'approved' LIMIT 1")
+      .prepare("SELECT status FROM verifications WHERE uid = ? AND status IN ('approved', 'pending') LIMIT 1")
       .get(authUser.uid) as Record<string, unknown> | undefined;
     const ownerVerified = authUser.email === ADMIN_EMAIL || Boolean(ownerVerifRow) ? 1 : 0;
     const ownerNotes = clampString(req.body?.ownerNotes, 300);
@@ -1247,7 +1247,7 @@ async function startServer() {
     const applicantEmail = authUser.email || clampString(req.body?.applicantEmail, 160);
     const applicantAvatar = safeImageDataOrUrl(req.body?.applicantAvatar) || '';
     const applicantVerifRow = sqlite
-      .prepare("SELECT status FROM verifications WHERE uid = ? AND status = 'approved' LIMIT 1")
+      .prepare("SELECT status FROM verifications WHERE uid = ? AND status IN ('approved', 'pending') LIMIT 1")
       .get(authUser.uid) as Record<string, unknown> | undefined;
     const applicantVerified = authUser.email === ADMIN_EMAIL || Boolean(applicantVerifRow) ? 1 : 0;
     const applicantMessage = clampString(req.body?.applicantMessage, 300);
@@ -1496,7 +1496,7 @@ async function startServer() {
       buyerAvatar = safeImageDataOrUrl(verifAvatarRow?.selfieUrl) || '';
     }
     const buyerVerifRow = sqlite
-      .prepare("SELECT status FROM verifications WHERE uid = ? AND status = 'approved' LIMIT 1")
+      .prepare("SELECT status FROM verifications WHERE uid = ? AND status IN ('approved', 'pending') LIMIT 1")
       .get(authUser.uid) as Record<string, unknown> | undefined;
     const buyerVerified = authUser.email === ADMIN_EMAIL || Boolean(buyerVerifRow) ? 1 : 0;
     const buyerNotes = clampString(req.body?.buyerNotes, 300);

@@ -69,7 +69,8 @@ import {
   ChevronRight,
   Coins,
   Pencil,
-  Trash2
+  Trash2,
+  Settings
 } from 'lucide-react';
 
 // Initialize Firebase Authentication only (user & app data is stored in our server SQLite database)
@@ -673,207 +674,124 @@ function LocationAutocompleteInput({
   );
 }
 
-// WeChat-Style Native Vector Navigation Icons (Chats, Contacts, Discover, Store, Me)
-function WeChatNavIcon({ name, active }: { name: string; active: boolean }) {
+// Facebook-Style Native Vector Navigation Icons (Friends, Notifications, Video/Feed, Marketplace, Menu)
+function FacebookNavIcon({ name, active }: { name: string; active: boolean }) {
+  const activeColor = '#000000';
+  const inactiveColor = '#000000';
+
   return (
     <div className="relative w-7 h-7 flex items-center justify-center transition-transform">
-      {/* Seekers: WeChat Chats (微信 / 聊天 - Twin Dialogue Bubbles) */}
+      {/* Seekers: Facebook Friends / People */}
       {name === 'Seekers' && (
         <svg viewBox="0 0 28 28" className="w-[26px] h-[26px]" fill="none">
           {active ? (
             <>
-              {/* Back / Left Larger Bubble */}
-              <path
-                d="M11.8 5C6.4 5 2 9.1 2 14.1c0 3.1 1.7 5.8 4.3 7.4l-.9 3.5c-.1.3.2.6.5.5l3.9-1.4c.6.2 1.3.3 2 .3 5.4 0 9.8-4.1 9.8-9.1C21.6 9.1 17.2 5 11.8 5z"
-                fill="#07C160"
-              />
-              <circle cx="8.5" cy="13.2" r="1.3" fill="#ffffff" />
-              <circle cx="14.5" cy="13.2" r="1.3" fill="#ffffff" />
-
-              {/* Front / Right Overlapping Bubble with cutout border */}
-              <path
-                d="M18.8 12.5c-.4 0-.7 0-1.1.1 1.2 1.3 1.9 3 1.9 4.9 0 4.1-3.4 7.4-7.6 7.4-.3 0-.6 0-.9-.1.9 1.4 2.5 2.3 4.3 2.3.6 0 1.1-.1 1.6-.2l3.1 1.1c.3.1.5-.1.4-.4l-.7-2.6c1.9-1.2 3.1-3.3 3.1-5.7 0-3.8-3.3-6.8-7.3-6.8z"
-                fill="#07C160"
-                stroke="#F7F7F7"
-                strokeWidth="1.4"
-              />
-              <circle cx="16.5" cy="19.2" r="1.1" fill="#ffffff" />
-              <circle cx="21" cy="19.2" r="1.1" fill="#ffffff" />
+              {/* Back person */}
+              <circle cx="18" cy="9.5" r="3.5" fill={activeColor} />
+              <path d="M12.5 21.5c0-3.3 2.7-5.5 6-5.5s6 2.2 6 5.5z" fill={activeColor} />
+              {/* Front person */}
+              <circle cx="10" cy="9" r="4" fill={activeColor} />
+              <path d="M3.5 21.5c0-3.6 3-6.5 6.5-6.5 1.4 0 2.7.4 3.8 1.2-1.3 1.5-2.1 3.5-2.1 5.8 0 .5.1 1 .2 1.5H3.5z" fill={activeColor} />
             </>
           ) : (
             <>
-              {/* Left Bubble Outline */}
-              <path
-                d="M11.8 5.2C6.5 5.2 2.2 9.2 2.2 14.1c0 3 1.7 5.7 4.2 7.3l-.8 3.3c-.1.3.2.5.4.4l3.7-1.3c.7.2 1.4.3 2.1.3 5.3 0 9.6-4 9.6-8.9 0-4.9-4.3-8.9-9.6-8.9z"
-                stroke="#7F7F7F"
-                strokeWidth="1.75"
-                strokeLinejoin="round"
-              />
-              <circle cx="8.5" cy="13.2" r="1.2" fill="#7F7F7F" />
-              <circle cx="14.5" cy="13.2" r="1.2" fill="#7F7F7F" />
-
-              {/* Right Overlapping Bubble Outline */}
-              <path
-                d="M18.8 12.8c-.3 0-.6 0-.9.1 1.2 1.3 1.9 3 1.9 4.8 0 4-3.3 7.3-7.4 7.3-.3 0-.6 0-.8-.1.9 1.4 2.4 2.3 4.2 2.3.5 0 1.1-.1 1.6-.2l3.1 1.1c.3.1.5-.1.4-.4l-.7-2.6c1.9-1.2 3.1-3.3 3.1-5.6 0-3.7-3.2-6.7-7.2-6.7z"
-                stroke="#7F7F7F"
-                strokeWidth="1.75"
-                strokeLinejoin="round"
-                fill="#F7F7F7"
-              />
-              <circle cx="16.5" cy="19.2" r="1.1" fill="#7F7F7F" />
-              <circle cx="21" cy="19.2" r="1.1" fill="#7F7F7F" />
+              {/* Back person outline */}
+              <circle cx="18" cy="9.5" r="3.2" stroke={inactiveColor} strokeWidth="1.7" />
+              <path d="M13 21c0-2.8 2.3-5 5-5s5 2.2 5 5" stroke={inactiveColor} strokeWidth="1.7" strokeLinecap="round" />
+              {/* Front person outline */}
+              <circle cx="10" cy="9" r="3.6" stroke={inactiveColor} strokeWidth="1.7" />
+              <path d="M4 21c0-3.2 2.7-5.8 6-5.8 1.2 0 2.3.4 3.2 1" stroke={inactiveColor} strokeWidth="1.7" strokeLinecap="round" />
             </>
           )}
         </svg>
       )}
 
-      {/* Referrals: WeChat Contacts (通讯录 - Address Card with Alphabet Index Tabs) */}
+      {/* Referrals: Facebook Notifications / Bell */}
       {name === 'Referrals' && (
         <svg viewBox="0 0 28 28" className="w-[26px] h-[26px]" fill="none">
           {active ? (
             <>
-              {/* Card Body */}
-              <rect x="4" y="3.5" width="16" height="21" rx="2.5" fill="#07C160" />
-              {/* Right Alphabet Tabs */}
               <path
-                d="M21.5 6.5h2.5c.6 0 1 .4 1 1v1.5c0 .6-.4 1-1 1h-2.5V6.5zM21.5 12h2.5c.6 0 1 .4 1 1v1.5c0 .6-.4 1-1 1h-2.5V12zM21.5 17.5h2.5c.6 0 1 .4 1 1v1.5c0 .6-.4 1-1 1h-2.5V17.5z"
-                fill="#07C160"
+                d="M14 4c-3.9 0-7 3.1-7 7v4.5l-1.8 3c-.5.8.1 1.8 1 1.8h15.6c.9 0 1.5-1 1-1.8L21 15.5V11c0-3.9-3.1-7-7-7z"
+                fill={activeColor}
               />
-              {/* White Cutout Silhouette */}
-              <circle cx="12" cy="10.5" r="3.2" fill="#ffffff" />
-              <path d="M7 20c0-2.8 2.2-4.8 5-4.8s5 2 5 4.8z" fill="#ffffff" />
+              <path
+                d="M11.5 22.5c0 1.4 1.1 2.5 2.5 2.5s2.5-1.1 2.5-2.5h-5z"
+                fill={activeColor}
+              />
             </>
           ) : (
             <>
-              {/* Card Body Outline */}
-              <rect x="4" y="3.5" width="16" height="21" rx="2.5" stroke="#7F7F7F" strokeWidth="1.75" />
-              {/* Right Alphabet Tabs Outline */}
               <path
-                d="M20 6.5h3.5a1 1 0 0 1 1 1v1.5a1 1 0 0 1-1 1H20M20 12h3.5a1 1 0 0 1 1 1v1.5a1 1 0 0 1-1 1H20M20 17.5h3.5a1 1 0 0 1 1 1v1.5a1 1 0 0 1-1 1H20"
-                stroke="#7F7F7F"
-                strokeWidth="1.75"
-                strokeLinecap="round"
+                d="M14 4.5c-3.6 0-6.5 2.9-6.5 6.5v4.3l-1.7 2.8c-.5.8.1 1.7 1 1.7h14.4c.9 0 1.5-.9 1-1.7l-1.7-2.8V11c0-3.6-2.9-6.5-6.5-6.5z"
+                stroke={inactiveColor}
+                strokeWidth="1.7"
+                strokeLinejoin="round"
               />
-              {/* Outline Silhouette */}
-              <circle cx="12" cy="10.5" r="2.8" stroke="#7F7F7F" strokeWidth="1.6" />
-              <path d="M7.5 19.5c0-2.4 2-4.2 4.5-4.2s4.5 1.8 4.5 4.2" stroke="#7F7F7F" strokeWidth="1.6" strokeLinecap="round" />
+              <path
+                d="M11 22.5c0 1.7 1.3 3 3 3s3-1.3 3-3H11z"
+                stroke={inactiveColor}
+                strokeWidth="1.7"
+              />
             </>
           )}
         </svg>
       )}
 
-      {/* GiGs: WeChat Discover (发现 - Signature Compass) */}
+      {/* GiGs: Facebook Briefcase / Jobs Icon */}
       {name === 'GiGs' && (
         <svg viewBox="0 0 28 28" className="w-[26px] h-[26px]" fill="none">
           {active ? (
             <>
-              {/* Compass Outer Ring */}
-              <circle cx="14" cy="14" r="10.5" stroke="#07C160" strokeWidth="2" />
-              {/* Compass Quadrant Marks */}
-              <line x1="14" y1="3.5" x2="14" y2="5" stroke="#07C160" strokeWidth="1.5" strokeLinecap="round" />
-              <line x1="14" y1="23" x2="14" y2="24.5" stroke="#07C160" strokeWidth="1.5" strokeLinecap="round" />
-              <line x1="3.5" y1="14" x2="5" y2="14" stroke="#07C160" strokeWidth="1.5" strokeLinecap="round" />
-              <line x1="23" y1="14" x2="24.5" y2="14" stroke="#07C160" strokeWidth="1.5" strokeLinecap="round" />
-              {/* Diagonal Pointer Needle */}
-              <path d="M14 14l5.8-5.8-3.2 8.5z" fill="#07C160" />
-              <path d="M14 14l-5.8 5.8 3.2-8.5z" fill="#07C160" opacity="0.6" />
-              <circle cx="14" cy="14" r="1.5" fill="#ffffff" />
+              {/* Briefcase Body */}
+              <rect x="3.5" y="9" width="21" height="15" rx="2.5" fill={activeColor} />
+              {/* Handle */}
+              <path d="M9 9V7.5a2 2 0 0 1 2-2h6a2 2 0 0 1 2 2V9" stroke={activeColor} strokeWidth="2" strokeLinecap="round" />
+              {/* Center Lock Clasp */}
+              <rect x="12" y="14" width="4" height="3" rx="1" fill="#ffffff" />
             </>
           ) : (
             <>
-              {/* Compass Outer Ring Outline */}
-              <circle cx="14" cy="14" r="10.5" stroke="#7F7F7F" strokeWidth="1.8" />
-              {/* Compass Quadrant Marks */}
-              <line x1="14" y1="3.5" x2="14" y2="5" stroke="#7F7F7F" strokeWidth="1.4" strokeLinecap="round" />
-              <line x1="14" y1="23" x2="14" y2="24.5" stroke="#7F7F7F" strokeWidth="1.4" strokeLinecap="round" />
-              <line x1="3.5" y1="14" x2="5" y2="14" stroke="#7F7F7F" strokeWidth="1.4" strokeLinecap="round" />
-              <line x1="23" y1="14" x2="24.5" y2="14" stroke="#7F7F7F" strokeWidth="1.4" strokeLinecap="round" />
-              {/* Diagonal Pointer Needle */}
-              <path d="M14 14l5.6-5.6-3 8.2z" fill="#7F7F7F" />
-              <path d="M14 14l-5.6 5.6 3-8.2z" stroke="#7F7F7F" strokeWidth="1.2" fill="none" />
-              <circle cx="14" cy="14" r="1.2" fill="#7F7F7F" />
+              {/* Briefcase Body Outline */}
+              <rect x="3.5" y="9" width="21" height="15" rx="2.5" stroke={inactiveColor} strokeWidth="1.7" />
+              {/* Handle */}
+              <path d="M9 9V7.5a2 2 0 0 1 2-2h6a2 2 0 0 1 2 2V9" stroke={inactiveColor} strokeWidth="1.7" strokeLinecap="round" />
+              {/* Center Lock Clasp */}
+              <rect x="12" y="14" width="4" height="3" rx="1" stroke={inactiveColor} strokeWidth="1.5" />
             </>
           )}
         </svg>
       )}
 
-      {/* Marketplace: WeChat Services / Store (微信小店 / 服务 / 购物 - Shopping Tote) */}
+      {/* Marketplace: Facebook Marketplace Storefront */}
       {name === 'Marketplace' && (
         <svg viewBox="0 0 28 28" className="w-[26px] h-[26px]" fill="none">
           {active ? (
             <>
-              {/* Bag Body */}
-              <path
-                d="M5.5 9h17l-1.4 13.2c-.1 1.3-1.2 2.3-2.5 2.3H9.4c-1.3 0-2.4-1-2.5-2.3L5.5 9z"
-                fill="#07C160"
-              />
-              {/* Bag Handle */}
-              <path
-                d="M10 9V6.2C10 4.4 11.8 3 14 3s4 1.4 4 3.2V9"
-                stroke="#07C160"
-                strokeWidth="2"
-                strokeLinecap="round"
-              />
-              {/* Inner Curve Accent */}
-              <path
-                d="M10 13.5c1 2.2 7 2.2 8 0"
-                stroke="#ffffff"
-                strokeWidth="1.8"
-                strokeLinecap="round"
-              />
+              <path d="M3.5 11.5L14 4l10.5 7.5v12.5a1.5 1.5 0 0 1-1.5 1.5h-18a1.5 1.5 0 0 1-1.5-1.5V11.5z" fill={activeColor} />
+              <rect x="10.5" y="15" width="7" height="10.5" rx="1" fill="#ffffff" />
             </>
           ) : (
             <>
-              {/* Bag Body Outline */}
-              <path
-                d="M5.5 9h17l-1.4 13.2c-.1 1.3-1.2 2.3-2.5 2.3H9.4c-1.3 0-2.4-1-2.5-2.3L5.5 9z"
-                stroke="#7F7F7F"
-                strokeWidth="1.8"
-                strokeLinejoin="round"
-              />
-              {/* Bag Handle */}
-              <path
-                d="M10 9V6.2C10 4.4 11.8 3 14 3s4 1.4 4 3.2V9"
-                stroke="#7F7F7F"
-                strokeWidth="1.8"
-                strokeLinecap="round"
-              />
-              {/* Inner Curve Accent */}
-              <path
-                d="M10.5 13.5c1 1.8 6 1.8 7 0"
-                stroke="#7F7F7F"
-                strokeWidth="1.5"
-                strokeLinecap="round"
-              />
+              <path d="M4 12l10-7.5L24 12v12a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V12z" stroke={inactiveColor} strokeWidth="1.7" strokeLinejoin="round" />
+              <rect x="10.5" y="15.5" width="7" height="9.5" rx="1" stroke={inactiveColor} strokeWidth="1.5" />
             </>
           )}
         </svg>
       )}
 
-      {/* Profile: WeChat "Me" (我 - User Profile Silhouette) */}
+      {/* Profile: Classic User Profile Bust Icon */}
       {name === 'Profile' && (
         <svg viewBox="0 0 28 28" className="w-[26px] h-[26px]" fill="none">
           {active ? (
             <>
-              {/* User Head */}
-              <circle cx="14" cy="8" r="4.3" fill="#07C160" />
-              {/* Ergonomic Curved Shoulders */}
-              <path
-                d="M5.5 23.5c0-4.4 3.8-7.5 8.5-7.5s8.5 3.1 8.5 7.5"
-                fill="#07C160"
-              />
+              <circle cx="14" cy="9" r="4.5" fill={activeColor} />
+              <path d="M5.5 22.5c0-4.1 3.8-7 8.5-7s8.5 2.9 8.5 7v1H5.5v-1z" fill={activeColor} />
             </>
           ) : (
             <>
-              {/* User Head Outline */}
-              <circle cx="14" cy="8" r="4" stroke="#7F7F7F" strokeWidth="1.8" />
-              {/* Torso Outline */}
-              <path
-                d="M6 23.5c0-4.2 3.6-7 8-7s8 2.8 8 7"
-                stroke="#7F7F7F"
-                strokeWidth="1.8"
-                strokeLinecap="round"
-              />
+              <circle cx="14" cy="9" r="4.2" stroke={inactiveColor} strokeWidth="1.7" />
+              <path d="M5.5 22.5c0-4.1 3.8-7 8.5-7s8.5 2.9 8.5 7" stroke={inactiveColor} strokeWidth="1.7" strokeLinecap="round" />
             </>
           )}
         </svg>
@@ -883,7 +801,7 @@ function WeChatNavIcon({ name, active }: { name: string; active: boolean }) {
 }
 
 // Keep BottomNavIcon3D as alias for backward compatibility
-const BottomNavIcon3D = WeChatNavIcon;
+const BottomNavIcon3D = FacebookNavIcon;
 
 export default function App() {
   const mapRef = useRef<HTMLDivElement>(null);
@@ -1083,6 +1001,8 @@ export default function App() {
   const [frontIdDataUrl, setFrontIdDataUrl] = useState<string>('');
   const [backIdDataUrl, setBackIdDataUrl] = useState<string>('');
   const [verificationStep, setVerificationStep] = useState<number>(1);
+  const [showProfileSettingsModal, setShowProfileSettingsModal] = useState(false);
+  const [isEditingVerification, setIsEditingVerification] = useState(false);
   const [isSubmittingVerification, setIsSubmittingVerification] = useState(false);
   const [fullScreenImage, setFullScreenImage] = useState<string | null>(null);
 
@@ -1503,9 +1423,12 @@ export default function App() {
   }, [firebaseUser]);
 
   // Check if current user is timegig2026@gmail.com or already verified
+  const userVerification = verificationsList.find(v => v.uid === firebaseUser?.uid);
   const isAdmin = firebaseUser?.email === 'timegig2026@gmail.com';
-  const userVerification = verificationsList.find(v => v.uid === firebaseUser?.uid && (v.email || v.frontIdUrl || v.status));
   const isVerified = isAdmin || userVerification?.status === 'approved';
+  const isVerificationPending = Boolean(userVerification && userVerification.status === 'pending');
+  // User can use the app if verification is approved OR pending (pending review takes up to 24 hours)
+  const canUseApp = isVerified || isVerificationPending;
 
   useEffect(() => {
     if (userVerification?.selfieUrl) {
@@ -2312,8 +2235,8 @@ export default function App() {
           showToast('You cannot hire yourself.');
           return;
         }
-        if (!isVerified) {
-          showToast('Please complete your ID verification in Profile before hiring a Seeker.');
+        if (!canUseApp) {
+          showToast('Please submit your ID verification in Profile. (Review takes 24 hours, but you can use the app immediately once submitted!)');
           setActiveMenuModal('Profile');
           return;
         }
@@ -2342,8 +2265,8 @@ export default function App() {
           showToast('You cannot apply to your own gig.');
           return;
         }
-        if (!isVerified) {
-          showToast('Please complete your ID verification in Profile before applying to a Gig.');
+        if (!canUseApp) {
+          showToast('Please submit your ID verification in Profile. (Review takes 24 hours, but you can use the app immediately once submitted!)');
           setActiveMenuModal('Profile');
           return;
         }
@@ -2410,7 +2333,7 @@ export default function App() {
       window.removeEventListener('edit-gig-from-map', handleEditGigFromMap);
       window.removeEventListener('delete-gig-from-map', handleDeleteGigFromMap);
     };
-  }, [seekersList, gigsList, isVerified, firebaseUser, userSeekerProfile]);
+  }, [seekersList, gigsList, canUseApp, firebaseUser, userSeekerProfile]);
 
   // Live Navigation Route on Leaflet Map (shared by Seekers & Gigs)
   useEffect(() => {
@@ -2526,6 +2449,35 @@ export default function App() {
         announceMinimalMilestone(meters, distKm);
       }
     })();
+
+    // Always show nearest police stations in color red when Navigating
+    fetch(`https://overpass-api.de/api/interpreter?data=[out:json];node["amenity"="police"](around:15000,${sLat},${sLng});out;`)
+      .then(res => res.json())
+      .then(data => {
+        if (!cancelled && data?.elements) {
+          data.elements.slice(0, 5).forEach((node: any) => {
+            if (node.lat && node.lon) {
+              const policeIcon = L.divIcon({
+                className: 'police-station-marker',
+                html: `
+                  <div class="relative flex items-center justify-center w-9 h-9">
+                    <div class="absolute w-10 h-10 bg-red-500/50 rounded-full animate-ping"></div>
+                    <div class="w-9 h-9 rounded-full bg-red-600 text-white border-2 border-white shadow-xl flex items-center justify-center font-bold text-xs">
+                      🚔
+                    </div>
+                  </div>
+                `,
+                iconSize: [36, 36],
+                iconAnchor: [18, 18]
+              });
+              L.marker([node.lat, node.lon], { icon: policeIcon })
+                .addTo(navLayer)
+                .bindPopup(`<div class="p-1 font-sans text-xs font-bold text-red-700">Police Station: ${escapeHtml(node.tags?.name || 'Local Police Station')}</div>`);
+            }
+          });
+        }
+      })
+      .catch(() => {});
 
     return () => {
       cancelled = true;
@@ -2886,8 +2838,9 @@ export default function App() {
       });
       setUserSelfie(selfieDataUrl);
       setVerificationStep(1);
+      setIsEditingVerification(false);
       await syncVerifications();
-      showToast('Verification documents submitted! Waiting for admin review.');
+      showToast('Verification documents submitted! Review takes ~24 hours, but full app access is active immediately.');
     } catch (err: any) {
       showToast(err?.message || 'Error submitting documents.');
     } finally {
@@ -3044,7 +2997,7 @@ export default function App() {
       </div>
 
       {/* Side Bubble Controls */}
-      <div className="absolute bottom-24 right-6 z-20 flex flex-col gap-2.5">
+      <div className="absolute bottom-28 right-6 z-20 flex flex-col gap-2.5">
         
         {/* Notification Bell Bubble Button */}
         {(() => {
@@ -3080,32 +3033,34 @@ export default function App() {
           <Crosshair className={`w-4 h-4 ${locationStatus === 'locating' ? 'animate-spin text-blue-600' : 'group-hover:rotate-45 transition-transform'}`} />
         </button>
 
-        {/* Zoom & Satellite Bubble Controls */}
-        <div className="bg-white/95 backdrop-blur-md border border-slate-200/85 rounded-2xl shadow-xl overflow-hidden flex flex-col">
-          <button
-            onClick={handleZoomIn}
-            className="w-11 h-10 hover:bg-slate-100 text-slate-700 flex items-center justify-center transition-colors border-b border-slate-100"
-            title="Zoom In"
-          >
-            <Plus className="w-4 h-4" />
-          </button>
-          <button
-            onClick={handleZoomOut}
-            className="w-11 h-10 hover:bg-slate-100 text-slate-700 flex items-center justify-center transition-colors border-b border-slate-100"
-            title="Zoom Out"
-          >
-            <Minus className="w-4 h-4" />
-          </button>
-          <button
-            onClick={handleSatelliteToggle}
-            className={`w-11 h-10 flex items-center justify-center transition-colors ${
-              isSatellite ? 'bg-blue-600 text-white' : 'hover:bg-slate-100 text-slate-700'
-            }`}
-            title="Toggle Satellite View"
-          >
-            <Globe className="w-4 h-4" />
-          </button>
-        </div>
+        {/* Zoom In Bubble Button */}
+        <button
+          onClick={handleZoomIn}
+          className="w-11 h-11 bg-white/95 backdrop-blur-md hover:bg-white text-slate-700 hover:text-blue-600 rounded-full shadow-xl border border-slate-200/80 flex items-center justify-center transition-all transform hover:scale-105 active:scale-95"
+          title="Zoom In"
+        >
+          <Plus className="w-4 h-4" />
+        </button>
+
+        {/* Zoom Out Bubble Button */}
+        <button
+          onClick={handleZoomOut}
+          className="w-11 h-11 bg-white/95 backdrop-blur-md hover:bg-white text-slate-700 hover:text-blue-600 rounded-full shadow-xl border border-slate-200/80 flex items-center justify-center transition-all transform hover:scale-105 active:scale-95"
+          title="Zoom Out"
+        >
+          <Minus className="w-4 h-4" />
+        </button>
+
+        {/* Satellite Toggle Bubble Button */}
+        <button
+          onClick={handleSatelliteToggle}
+          className={`w-11 h-11 backdrop-blur-md rounded-full shadow-xl border flex items-center justify-center transition-all transform hover:scale-105 active:scale-95 ${
+            isSatellite ? 'bg-blue-600 text-white border-blue-600 shadow-blue-600/30' : 'bg-white/95 hover:bg-white text-slate-700 border-slate-200/80'
+          }`}
+          title="Toggle Satellite View"
+        >
+          <Globe className="w-4 h-4" />
+        </button>
 
       </div>
 
@@ -3148,11 +3103,11 @@ export default function App() {
               className="flex-1 flex flex-col items-center justify-center h-full py-0.5 group transition-transform active:scale-95 focus:outline-none"
             >
               <div className="relative flex items-center justify-center">
-                <WeChatNavIcon name={item.name} active={isActive} />
+                <FacebookNavIcon name={item.name} active={isActive} />
               </div>
               <span
                 className={`text-[10px] leading-tight mt-0.5 tracking-tight transition-colors ${
-                  isActive ? 'font-medium text-[#07C160]' : 'font-normal text-[#7F7F7F]'
+                  isActive ? 'font-semibold text-[#000000]' : 'font-normal text-[#000000]'
                 }`}
               >
                 {item.name}
@@ -3517,8 +3472,8 @@ export default function App() {
                                     showToast('You cannot organize to view or buy your own listing.');
                                     return;
                                   }
-                                  if (!isVerified) {
-                                    showToast('Please complete your ID verification in Profile before organizing a meetup.');
+                                  if (!canUseApp) {
+                                    showToast('Please submit your ID verification in Profile. (Review takes 24 hours, but you can use the app immediately once submitted!)');
                                     setIsMarketplaceOpen(false);
                                     setActiveMenuModal('Profile');
                                     return;
@@ -3571,11 +3526,23 @@ export default function App() {
                 <h3 className="font-bold text-base text-slate-900">Profile</h3>
               </div>
             </div>
-            {firebaseUser && (
-              <span className={`px-2.5 py-1 rounded-full text-[10px] font-bold uppercase ${isVerified ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'}`}>
-                {isVerified ? 'Verified Account' : 'Verification Pending'}
+            <div className="flex items-center gap-2">
+              {firebaseUser && (
+                <button
+                  onClick={() => {
+                    playClickSound();
+                    setShowProfileSettingsModal(true);
+                  }}
+                  className="p-2 rounded-full hover:bg-slate-100 text-slate-700 transition-colors"
+                  title="App Settings"
+                >
+                  <Settings className="w-5 h-5 text-slate-800" />
+                </button>
+              )}
+              <span className={`px-2.5 py-1 rounded-full text-[10px] font-bold uppercase ${isVerified ? 'bg-emerald-100 text-emerald-800' : isVerificationPending ? 'bg-amber-100 text-amber-900 border border-amber-300' : 'bg-slate-100 text-slate-700'}`}>
+                {isVerified ? 'Verified Account' : isVerificationPending ? 'Pending (24h Review) • Active' : 'Verification Required'}
               </span>
-            )}
+            </div>
           </div>
 
           {/* Profile Full-Screen Content */}
@@ -3596,25 +3563,123 @@ export default function App() {
                       <p className="text-xs text-slate-500">{firebaseUser.email}</p>
                       <div className="flex items-center gap-1.5 mt-1.5">
                         <span className="px-2 py-0.5 rounded-full bg-purple-100 text-purple-700 text-[10px] font-semibold">{activeCurrency.code} ({activeCurrency.symbol})</span>
-                        <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${isVerified ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'}`}>
-                          {isVerified ? 'Verified Account' : 'Verification Pending'}
+                        <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${isVerified ? 'bg-emerald-100 text-emerald-800' : isVerificationPending ? 'bg-amber-100 text-amber-900 border border-amber-300' : 'bg-slate-100 text-slate-700'}`}>
+                          {isVerified ? 'Verified Account' : isVerificationPending ? 'Pending (24h Review) • Full App Access' : 'Verification Required'}
                         </span>
                       </div>
                     </div>
                   </div>
 
+                  {/* Verified Account Card */}
+                  {isVerified && (
+                    <div className="p-4 bg-emerald-50/80 border border-emerald-200 rounded-2xl flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-3">
+                        <div className="w-10 h-10 rounded-full bg-emerald-100 text-emerald-600 flex items-center justify-center shrink-0">
+                          <CheckCircle className="w-5 h-5" />
+                        </div>
+                        <div>
+                          <h5 className="font-bold text-xs text-emerald-900">Identity Verified</h5>
+                          <p className="text-[11px] text-emerald-700">Full access to Seekers, GiGs, and Marketplace</p>
+                        </div>
+                      </div>
+                      <span className="px-2.5 py-1 rounded-full text-[10px] font-bold uppercase bg-emerald-600 text-white shadow-sm">
+                        Verified
+                      </span>
+                    </div>
+                  )}
+
+                  {/* Verification Pending Review Card */}
+                  {!isVerified && isVerificationPending && !isEditingVerification && (
+                    <div className="p-4 bg-amber-50/70 border border-amber-200 rounded-2xl space-y-3">
+                      <div className="flex items-center justify-between pb-2 border-b border-amber-200/80">
+                        <div className="flex items-center gap-2">
+                          <Shield className="w-4 h-4 text-amber-600" />
+                          <h5 className="font-bold text-xs text-amber-900">Verification Under Review</h5>
+                        </div>
+                        <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase bg-amber-200/80 text-amber-900 border border-amber-400">
+                          Takes ~24 Hours
+                        </span>
+                      </div>
+
+                      <div className="p-3 bg-white/95 border border-emerald-300 rounded-xl space-y-1">
+                        <div className="flex items-center gap-1.5 text-emerald-700 font-bold text-xs">
+                          <CheckCircle className="w-4 h-4 shrink-0" />
+                          <span>Full App Access Enabled</span>
+                        </div>
+                        <p className="text-[11px] text-slate-600">
+                          Your verification documents are currently in review (pending takes up to 24 hours). You can freely explore the map, hire Seekers, apply to GiGs, and organize Marketplace meetups right now while review is underway!
+                        </p>
+                      </div>
+
+                      <p className="text-[11px] text-amber-800">
+                        Submitted: <strong>{userVerification?.idType || 'Official ID Document'}</strong> and live face selfie.
+                      </p>
+                      <div className="grid grid-cols-2 gap-2 pt-1">
+                        {userVerification?.selfieUrl && (
+                          <div className="p-2 bg-white rounded-xl border border-amber-200">
+                            <p className="text-[10px] font-semibold text-slate-500 mb-1">Face Selfie</p>
+                            <img
+                              src={userVerification.selfieUrl}
+                              alt="Selfie"
+                              onClick={() => setFullScreenImage(userVerification.selfieUrl)}
+                              className="w-full h-24 rounded-lg object-cover cursor-pointer hover:opacity-90"
+                            />
+                          </div>
+                        )}
+                        {userVerification?.frontIdUrl && (
+                          <div className="p-2 bg-white rounded-xl border border-amber-200">
+                            <p className="text-[10px] font-semibold text-slate-500 mb-1">Front of ID</p>
+                            <img
+                              src={userVerification.frontIdUrl}
+                              alt="Front ID"
+                              onClick={() => setFullScreenImage(userVerification.frontIdUrl)}
+                              className="w-full h-24 rounded-lg object-cover cursor-pointer hover:opacity-90"
+                            />
+                          </div>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          playClickSound();
+                          if (userVerification?.selfieUrl) setSelfieDataUrl(userVerification.selfieUrl);
+                          if (userVerification?.frontIdUrl) setFrontIdDataUrl(userVerification.frontIdUrl);
+                          if (userVerification?.backIdUrl) setBackIdDataUrl(userVerification.backIdUrl);
+                          if (userVerification?.idType) setIdType(userVerification.idType);
+                          setVerificationStep(1);
+                          setIsEditingVerification(true);
+                        }}
+                        className="w-full py-2 bg-white hover:bg-amber-100 text-amber-900 border border-amber-300 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors"
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                        <span>Update / Re-take Documents</span>
+                      </button>
+                    </div>
+                  )}
+
                   {/* Screen-by-Screen Identity Verification Wizard */}
-                  {!isVerified && (
+                  {!isVerified && (!userVerification || userVerification.status === 'rejected' || isEditingVerification) && (
                     <div className="p-4 bg-slate-50 border border-slate-200 rounded-2xl space-y-3">
                       <div className="flex items-center justify-between pb-2 border-b border-slate-200">
                         <h5 className="font-bold text-xs text-slate-900 flex items-center gap-1.5">
                           <Shield className="w-4 h-4 text-purple-600" />
                           Identity Verification (Step {verificationStep} of 4)
                         </h5>
-                        <div className="flex gap-1">
-                          {[1, 2, 3, 4].map((s) => (
-                            <div key={s} className={`w-5 h-1.5 rounded-full ${verificationStep === s ? 'bg-purple-600' : s < verificationStep ? 'bg-emerald-500' : 'bg-slate-200'}`} />
-                          ))}
+                        <div className="flex items-center gap-2">
+                          {isEditingVerification && (
+                            <button
+                              type="button"
+                              onClick={() => setIsEditingVerification(false)}
+                              className="text-[10px] font-semibold text-slate-500 hover:text-slate-700"
+                            >
+                              Cancel
+                            </button>
+                          )}
+                          <div className="flex gap-1">
+                            {[1, 2, 3, 4].map((s) => (
+                              <div key={s} className={`w-5 h-1.5 rounded-full ${verificationStep === s ? 'bg-purple-600' : s < verificationStep ? 'bg-emerald-500' : 'bg-slate-200'}`} />
+                            ))}
+                          </div>
                         </div>
                       </div>
 
@@ -3688,7 +3753,7 @@ export default function App() {
                             onClick={() => { playClickSound(); stopCamera(); setVerificationStep(2); }}
                             className={`w-full py-2.5 rounded-xl text-xs font-semibold transition-all shadow-md ${selfieDataUrl ? 'bg-purple-600 hover:bg-purple-500 text-white shadow-purple-600/20' : 'bg-slate-300 text-slate-500 cursor-not-allowed'}`}
                           >
-                            Next: Select ID Type
+                            Next: Select ID Type (Step 2 of 4)
                           </button>
                         </div>
                       )}
@@ -3714,14 +3779,14 @@ export default function App() {
                               onClick={() => { playClickSound(); setVerificationStep(1); }}
                               className="w-1/3 py-2.5 bg-slate-200 hover:bg-slate-300 text-slate-700 rounded-xl text-xs font-semibold transition-all"
                             >
-                              Back
+                              Back (Step 1)
                             </button>
                             <button
                               type="button"
                               onClick={() => { playClickSound(); setVerificationStep(3); }}
                               className="w-2/3 py-2.5 bg-purple-600 hover:bg-purple-500 text-white rounded-xl text-xs font-semibold shadow-md shadow-purple-600/20 transition-all"
                             >
-                              Next: Front ID
+                              Next: Front of ID (Step 3 of 4)
                             </button>
                           </div>
                         </div>
@@ -3748,7 +3813,7 @@ export default function App() {
                               onClick={() => { playClickSound(); setVerificationStep(2); }}
                               className="w-1/3 py-2.5 bg-slate-200 hover:bg-slate-300 text-slate-700 rounded-xl text-xs font-semibold transition-all"
                             >
-                              Back
+                              Back (Step 2)
                             </button>
                             <button
                               type="button"
@@ -3756,7 +3821,7 @@ export default function App() {
                               onClick={() => { playClickSound(); setVerificationStep(4); }}
                               className={`w-2/3 py-2.5 rounded-xl text-xs font-semibold transition-all shadow-md ${frontIdDataUrl ? 'bg-purple-600 hover:bg-purple-500 text-white shadow-purple-600/20' : 'bg-slate-300 text-slate-500 cursor-not-allowed'}`}
                             >
-                              Next: Back ID & Review
+                              Next: Review &amp; Back ID (Step 4 of 4)
                             </button>
                           </div>
                         </div>
@@ -3779,8 +3844,18 @@ export default function App() {
                           </div>
 
                           <div className="p-3 bg-purple-50/60 rounded-xl border border-purple-100 space-y-1">
-                            <h6 className="font-semibold text-xs text-purple-900">Ready to Submit</h6>
-                            <p className="text-[10px] text-purple-700">Type: {idType} • Selfie: {selfieDataUrl ? '✓' : '✗'} • Front ID: {frontIdDataUrl ? '✓' : '✗'}</p>
+                            <h6 className="font-semibold text-xs text-purple-900">Summary Review</h6>
+                            <p className="text-[10px] text-purple-700">Document Type: {idType} • Face Selfie: {selfieDataUrl ? '✓' : '✗'} • Front ID: {frontIdDataUrl ? '✓' : '✗'} • Back ID: {backIdDataUrl ? '✓' : 'None'}</p>
+                          </div>
+
+                          <div className="p-3 bg-amber-50/80 border border-amber-200 rounded-xl space-y-1">
+                            <div className="flex items-center gap-1.5 text-amber-900 font-semibold text-xs">
+                              <Shield className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                              <span>24-Hour Review Notice</span>
+                            </div>
+                            <p className="text-[11px] text-amber-800 leading-relaxed">
+                              Official document review takes up to <strong>24 hours</strong>. You can use all app features (explore, hire Seekers, apply to GiGs, and organize Marketplace meetups) immediately after submitting!
+                            </p>
                           </div>
 
                           <div className="flex gap-2">
@@ -3789,7 +3864,7 @@ export default function App() {
                               onClick={() => { playClickSound(); setVerificationStep(3); }}
                               className="w-1/3 py-2.5 bg-slate-200 hover:bg-slate-300 text-slate-700 rounded-xl text-xs font-semibold transition-all"
                             >
-                              Back
+                              Back (Step 3)
                             </button>
                             <button
                               type="button"
@@ -3865,84 +3940,6 @@ export default function App() {
                       </div>
                     </div>
                   )}
-
-                  <div className="space-y-3">
-                    <h5 className="font-bold text-xs text-slate-400 uppercase tracking-wider">App Settings</h5>
-                    <div className="flex items-center justify-between p-3 bg-slate-50 rounded-2xl">
-                      <div className="flex items-center gap-2.5">
-                        {notificationSoundEnabled ? <Bell className="w-5 h-5 text-rose-500" /> : <Bell className="w-5 h-5 text-slate-400" />}
-                        <div>
-                          <h4 className="font-semibold text-xs text-slate-900">Notification Bell Sound</h4>
-                          <p className="text-[10px] text-slate-500">Chime on new gigs, items &amp; seekers</p>
-                        </div>
-                      </div>
-                      <button
-                        onClick={() => {
-                          playClickSound();
-                          setNotificationSoundEnabled(!notificationSoundEnabled);
-                        }}
-                        className={`w-12 h-6 flex items-center rounded-full p-1 transition-colors ${
-                          notificationSoundEnabled ? 'bg-rose-500 justify-end' : 'bg-slate-300 justify-start'
-                        }`}
-                      >
-                        <div className="w-4 h-4 rounded-full bg-white shadow-md" />
-                      </button>
-                    </div>
-                    <div className="flex items-center justify-between p-3 bg-slate-50 rounded-2xl">
-                      <div className="flex items-center gap-2.5">
-                        {soundEnabled ? <Volume2 className="w-5 h-5 text-blue-600" /> : <VolumeX className="w-5 h-5 text-slate-400" />}
-                        <div>
-                          <h4 className="font-semibold text-xs text-slate-900">Sound Effects</h4>
-                          <p className="text-[10px] text-slate-500">Play click sound on icon actions</p>
-                        </div>
-                      </div>
-                      <button
-                        onClick={() => {
-                          playClickSound();
-                          setSoundEnabled(!soundEnabled);
-                        }}
-                        className={`w-12 h-6 flex items-center rounded-full p-1 transition-colors ${
-                          soundEnabled ? 'bg-blue-600 justify-end' : 'bg-slate-300 justify-start'
-                        }`}
-                      >
-                        <div className="w-4 h-4 rounded-full bg-white shadow-md" />
-                      </button>
-                    </div>
-                    <div className="p-3 bg-slate-50 rounded-2xl space-y-2">
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-2.5">
-                          <Coins className="w-5 h-5 text-emerald-600 shrink-0" />
-                          <div>
-                            <h4 className="font-semibold text-xs text-slate-900">Country Currency</h4>
-                            <p className="text-[10px] text-slate-500">
-                              {activeCurrency.countryName} • {activeCurrency.code} ({activeCurrency.symbol})
-                            </p>
-                          </div>
-                        </div>
-                      </div>
-                      <select
-                        value={manualCountryCode}
-                        onChange={(e) => {
-                          playClickSound();
-                          setManualCountryCode(e.target.value);
-                        }}
-                        aria-label="Select country currency"
-                        className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs text-slate-800 font-medium focus:outline-none focus:ring-2 focus:ring-emerald-500"
-                      >
-                        <option value="AUTO">
-                          Auto-Detect ({getCurrencyInfoForCountry(detectedCountryCode).countryName} • {getCurrencyInfoForCountry(detectedCountryCode).code})
-                        </option>
-                        {Object.entries(COUNTRY_NAMES).map(([cc, name]) => {
-                          const info = getCurrencyInfoForCountry(cc);
-                          return (
-                            <option key={cc} value={cc}>
-                              {name} ({info.code} {info.symbol})
-                            </option>
-                          );
-                        })}
-                      </select>
-                    </div>
-                  </div>
 
                   <button
                     onClick={handleSignOut}
@@ -4157,11 +4154,11 @@ export default function App() {
               {/* SEEKERS FEATURE WITH SEARCH, HIRE & BECOME A SEEKER */}
               {activeMenuModal === 'Seekers' && !hiredSeeker && !showBecomeSeekerForm && (
                 <div className="space-y-3">
-                  {!isVerified ? (
+                  {!canUseApp ? (
                     <div className="p-4 bg-amber-50 border border-amber-200 rounded-2xl text-center space-y-2">
                       <AlertTriangle className="w-8 h-8 text-amber-500 mx-auto" />
                       <h4 className="font-bold text-xs text-amber-900">ID Verification Required</h4>
-                      <p className="text-[11px] text-amber-700">Please complete your identity verification in your Profile before viewing or offering seeker services.</p>
+                      <p className="text-[11px] text-amber-700">Please submit your identity verification in your Profile. Review takes up to 24 hours, but you get full access to Seekers immediately upon submission!</p>
                       <button
                         onClick={() => setActiveMenuModal('Profile')}
                         className="px-4 py-2 bg-amber-600 hover:bg-amber-500 text-white rounded-xl text-xs font-semibold shadow-sm"
@@ -4965,8 +4962,8 @@ export default function App() {
                                     showToast('You cannot apply to your own gig.');
                                     return;
                                   }
-                                  if (!isVerified) {
-                                    showToast('Please complete your ID verification in Profile before applying to a Gig.');
+                                  if (!canUseApp) {
+                                    showToast('Please submit your ID verification in Profile before applying to a Gig. (Review takes ~24h, with immediate access upon submitting!)');
                                     setActiveMenuModal('Profile');
                                     return;
                                   }
@@ -6919,8 +6916,8 @@ export default function App() {
             showToast('You cannot organize to view or buy your own listing.');
             return;
           }
-          if (!isVerified) {
-            showToast('Please complete your ID verification in Profile before organizing a meetup.');
+          if (!canUseApp) {
+            showToast('Please submit your ID verification in Profile before organizing a meetup. (Pending review takes up to 24h, with immediate access upon submitting!)');
             setFullScreenMarketItem(null);
             setIsMarketplaceOpen(false);
             setActiveMenuModal('Profile');
@@ -7698,6 +7695,120 @@ export default function App() {
                 <span>Delete Permanently</span>
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* APP SETTINGS MODAL */}
+      {showProfileSettingsModal && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="relative bg-white rounded-3xl shadow-2xl border border-slate-100 w-full max-w-sm p-6 space-y-4 animate-in fade-in zoom-in duration-200">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-100">
+              <h3 className="font-bold text-base text-slate-900 flex items-center gap-2">
+                <Settings className="w-5 h-5 text-purple-600" />
+                <span>App Settings</span>
+              </h3>
+              <button
+                type="button"
+                onClick={() => {
+                  playClickSound();
+                  setShowProfileSettingsModal(false);
+                }}
+                className="p-1.5 rounded-full hover:bg-slate-100 text-slate-400 hover:text-slate-600"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="space-y-3 text-xs">
+              <div className="flex items-center justify-between p-3 bg-slate-50 rounded-2xl">
+                <div className="flex items-center gap-2.5">
+                  {notificationSoundEnabled ? <Bell className="w-5 h-5 text-rose-500" /> : <Bell className="w-5 h-5 text-slate-400" />}
+                  <div>
+                    <h4 className="font-semibold text-xs text-slate-900">Notification Bell Sound</h4>
+                    <p className="text-[10px] text-slate-500">Chime on new gigs, items &amp; seekers</p>
+                  </div>
+                </div>
+                <button
+                  onClick={() => {
+                    playClickSound();
+                    setNotificationSoundEnabled(!notificationSoundEnabled);
+                  }}
+                  className={`w-12 h-6 flex items-center rounded-full p-1 transition-colors ${
+                    notificationSoundEnabled ? 'bg-rose-500 justify-end' : 'bg-slate-300 justify-start'
+                  }`}
+                >
+                  <div className="w-4 h-4 rounded-full bg-white shadow-md" />
+                </button>
+              </div>
+
+              <div className="flex items-center justify-between p-3 bg-slate-50 rounded-2xl">
+                <div className="flex items-center gap-2.5">
+                  {soundEnabled ? <Volume2 className="w-5 h-5 text-blue-600" /> : <VolumeX className="w-5 h-5 text-slate-400" />}
+                  <div>
+                    <h4 className="font-semibold text-xs text-slate-900">Sound Effects</h4>
+                    <p className="text-[10px] text-slate-500">Play click sound on icon actions</p>
+                  </div>
+                </div>
+                <button
+                  onClick={() => {
+                    playClickSound();
+                    setSoundEnabled(!soundEnabled);
+                  }}
+                  className={`w-12 h-6 flex items-center rounded-full p-1 transition-colors ${
+                    soundEnabled ? 'bg-blue-600 justify-end' : 'bg-slate-300 justify-start'
+                  }`}
+                >
+                  <div className="w-4 h-4 rounded-full bg-white shadow-md" />
+                </button>
+              </div>
+
+              <div className="p-3 bg-slate-50 rounded-2xl space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2.5">
+                    <Coins className="w-5 h-5 text-emerald-600 shrink-0" />
+                    <div>
+                      <h4 className="font-semibold text-xs text-slate-900">Country Currency</h4>
+                      <p className="text-[10px] text-slate-500">
+                        {activeCurrency.countryName} • {activeCurrency.code} ({activeCurrency.symbol})
+                      </p>
+                    </div>
+                  </div>
+                </div>
+                <select
+                  value={manualCountryCode}
+                  onChange={(e) => {
+                    playClickSound();
+                    setManualCountryCode(e.target.value);
+                  }}
+                  aria-label="Select country currency"
+                  className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs text-slate-800 font-medium focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                >
+                  <option value="AUTO">
+                    Auto-Detect ({getCurrencyInfoForCountry(detectedCountryCode).countryName} • {getCurrencyInfoForCountry(detectedCountryCode).code})
+                  </option>
+                  {Object.entries(COUNTRY_NAMES).map(([cc, name]) => {
+                    const info = getCurrencyInfoForCountry(cc);
+                    return (
+                      <option key={cc} value={cc}>
+                        {name} ({info.code} {info.symbol})
+                      </option>
+                    );
+                  })}
+                </select>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                playClickSound();
+                setShowProfileSettingsModal(false);
+              }}
+              className="w-full py-2.5 bg-purple-600 hover:bg-purple-500 text-white rounded-xl text-xs font-semibold shadow-md"
+            >
+              Done
+            </button>
           </div>
         </div>
       )}
