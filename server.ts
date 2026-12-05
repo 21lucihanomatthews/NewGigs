@@ -5,11 +5,19 @@ import http from 'node:http';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import express, { Request, Response, NextFunction } from 'express';
+import * as webpush from 'web-push';
 import { WebSocketServer, WebSocket } from 'ws';
 
 const PORT = 3000;
 const ADMIN_EMAIL = 'timegig2026@gmail.com';
 const FIREBASE_CERTS_URL = 'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
+
+process.on('uncaughtException', (err) => {
+  console.warn('Process uncaughtException caught safely:', err?.message || err);
+});
+process.on('unhandledRejection', (reason: any) => {
+  console.warn('Process unhandledRejection caught safely:', reason?.message || reason);
+});
 
 interface FirebaseConfig {
   projectId: string;
@@ -346,6 +354,68 @@ sqlite.exec(`
     completedAt TEXT NOT NULL DEFAULT '',
     cancelledAt TEXT NOT NULL DEFAULT ''
   );
+
+  CREATE TABLE IF NOT EXISTS push_config (
+    id TEXT PRIMARY KEY,
+    publicKey TEXT NOT NULL,
+    privateKey TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    createdAt TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS push_subscriptions (
+    id TEXT PRIMARY KEY,
+    uid TEXT NOT NULL,
+    email TEXT NOT NULL DEFAULT '',
+    endpoint TEXT NOT NULL UNIQUE,
+    p256dh TEXT NOT NULL,
+    auth TEXT NOT NULL,
+    userAgent TEXT NOT NULL DEFAULT '',
+    lastLat REAL,
+    lastLng REAL,
+    createdAt TEXT NOT NULL,
+    updatedAt TEXT NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_push_subscriptions_uid ON push_subscriptions(uid);
+
+  CREATE TABLE IF NOT EXISTS notification_preferences (
+    uid TEXT PRIMARY KEY,
+    new_gigs INTEGER NOT NULL DEFAULT 1,
+    hiring_requests INTEGER NOT NULL DEFAULT 1,
+    application_updates INTEGER NOT NULL DEFAULT 1,
+    seeker_applications INTEGER NOT NULL DEFAULT 1,
+    account_verification INTEGER NOT NULL DEFAULT 1,
+    subscription_payments INTEGER NOT NULL DEFAULT 1,
+    interestKeywords TEXT NOT NULL DEFAULT '',
+    radiusKm REAL NOT NULL DEFAULT 50,
+    updatedAt TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS push_delivery_log (
+    dedupeKey TEXT PRIMARY KEY,
+    uid TEXT NOT NULL,
+    category TEXT NOT NULL,
+    status TEXT NOT NULL,
+    createdAt TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS user_notifications (
+    id TEXT PRIMARY KEY,
+    uid TEXT NOT NULL,
+    category TEXT NOT NULL,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL,
+    url TEXT NOT NULL,
+    actionType TEXT NOT NULL DEFAULT '',
+    entityId TEXT NOT NULL DEFAULT '',
+    avatar TEXT NOT NULL DEFAULT '',
+    dedupeKey TEXT NOT NULL UNIQUE,
+    isRead INTEGER NOT NULL DEFAULT 0,
+    createdAt TEXT NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_user_notifications_uid ON user_notifications(uid, createdAt DESC);
 `);
 
 // Ensure existing SQLite gigs tables upgrade cleanly with new columns
@@ -466,12 +536,353 @@ function safeImageDataOrUrl(val: unknown, maxLen = 1500000): string {
   return '';
 }
 
+type NotificationCategory =
+  | 'new_gigs'
+  | 'hiring_requests'
+  | 'application_updates'
+  | 'seeker_applications'
+  | 'account_verification'
+  | 'subscription_payments';
+
+const NOTIFICATION_CATEGORIES: NotificationCategory[] = [
+  'new_gigs',
+  'hiring_requests',
+  'application_updates',
+  'seeker_applications',
+  'account_verification',
+  'subscription_payments',
+];
+
+function initVapidConfig(): { publicKey: string; subject: string } {
+  const envPublic = (process.env.VAPID_PUBLIC_KEY || '').trim();
+  const envPrivate = (process.env.VAPID_PRIVATE_KEY || '').trim();
+  const envSubject = (process.env.VAPID_SUBJECT || `mailto:${ADMIN_EMAIL}`).trim();
+
+  if (envPublic && envPrivate) {
+    webpush.setVapidDetails(envSubject, envPublic, envPrivate);
+    return { publicKey: envPublic, subject: envSubject };
+  }
+
+  const existing = sqlite
+    .prepare("SELECT publicKey, privateKey, subject FROM push_config WHERE id = 'vapid' LIMIT 1")
+    .get() as { publicKey: string; privateKey: string; subject: string } | undefined;
+
+  if (existing?.publicKey && existing?.privateKey) {
+    webpush.setVapidDetails(existing.subject || envSubject, existing.publicKey, existing.privateKey);
+    return { publicKey: existing.publicKey, subject: existing.subject || envSubject };
+  }
+
+  const generated = webpush.generateVAPIDKeys();
+  const nowIso = new Date().toISOString();
+  sqlite
+    .prepare(
+      `INSERT OR REPLACE INTO push_config (id, publicKey, privateKey, subject, createdAt)
+       VALUES ('vapid', ?, ?, ?, ?)`
+    )
+    .run(generated.publicKey, generated.privateKey, envSubject, nowIso);
+  webpush.setVapidDetails(envSubject, generated.publicKey, generated.privateKey);
+  return { publicKey: generated.publicKey, subject: envSubject };
+}
+
+const vapidConfig = initVapidConfig();
+
+interface NotificationPreferencesRecord {
+  uid: string;
+  new_gigs: boolean;
+  hiring_requests: boolean;
+  application_updates: boolean;
+  seeker_applications: boolean;
+  account_verification: boolean;
+  subscription_payments: boolean;
+  interestKeywords: string;
+  radiusKm: number;
+  updatedAt: string;
+}
+
+function getOrCreateNotificationPreferences(uid: string): NotificationPreferencesRecord {
+  const row = sqlite
+    .prepare('SELECT * FROM notification_preferences WHERE uid = ? LIMIT 1')
+    .get(uid) as Record<string, unknown> | undefined;
+  if (!row) {
+    const nowIso = new Date().toISOString();
+    sqlite
+      .prepare(
+        `INSERT OR IGNORE INTO notification_preferences (
+          uid, new_gigs, hiring_requests, application_updates, seeker_applications,
+          account_verification, subscription_payments, interestKeywords, radiusKm, updatedAt
+        ) VALUES (?, 1, 1, 1, 1, 1, 1, '', 50, ?)`
+      )
+      .run(uid, nowIso);
+    return {
+      uid,
+      new_gigs: true,
+      hiring_requests: true,
+      application_updates: true,
+      seeker_applications: true,
+      account_verification: true,
+      subscription_payments: true,
+      interestKeywords: '',
+      radiusKm: 50,
+      updatedAt: nowIso,
+    };
+  }
+  return {
+    uid: String(row.uid),
+    new_gigs: Boolean(row.new_gigs),
+    hiring_requests: Boolean(row.hiring_requests),
+    application_updates: Boolean(row.application_updates),
+    seeker_applications: Boolean(row.seeker_applications),
+    account_verification: Boolean(row.account_verification),
+    subscription_payments: Boolean(row.subscription_payments),
+    interestKeywords: String(row.interestKeywords || ''),
+    radiusKm: Number.isFinite(Number(row.radiusKm)) ? Number(row.radiusKm) : 50,
+    updatedAt: String(row.updatedAt || ''),
+  };
+}
+
+function haversineKm(lat1: number, lng1: number, lat2: number, lng2: number): number {
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const R = 6371;
+  const dLat = toRad(lat2 - lat1);
+  const dLng = toRad(lng2 - lng1);
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) * Math.sin(dLng / 2);
+  return R * (2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a)));
+}
+
+function isValidPushEndpoint(endpoint: string): boolean {
+  try {
+    const parsed = new URL(endpoint);
+    return parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+interface DispatchNotificationInput {
+  uid: string;
+  category: NotificationCategory;
+  title: string;
+  body: string;
+  url: string;
+  actionType?: string;
+  entityId?: string;
+  avatar?: string;
+  dedupeKey: string;
+}
+
+async function sendPushToUser(input: DispatchNotificationInput): Promise<{ delivered: number; stored: boolean; skippedReason?: string }> {
+  const targetUid = clampString(input.uid, 160);
+  if (!targetUid) {
+    return { delivered: 0, stored: false, skippedReason: 'missing_uid' };
+  }
+
+  const prefs = getOrCreateNotificationPreferences(targetUid);
+  if (!prefs[input.category]) {
+    return { delivered: 0, stored: false, skippedReason: 'disabled_by_preference' };
+  }
+
+  const nowIso = new Date().toISOString();
+  const dedupeResult = sqlite
+    .prepare(
+      `INSERT OR IGNORE INTO push_delivery_log (dedupeKey, uid, category, status, createdAt)
+       VALUES (?, ?, ?, 'queued', ?)`
+    )
+    .run(input.dedupeKey, targetUid, input.category, nowIso);
+
+  if (dedupeResult.changes === 0) {
+    return { delivered: 0, stored: false, skippedReason: 'duplicate' };
+  }
+
+  const notifId = crypto.randomUUID();
+  sqlite
+    .prepare(
+      `INSERT OR IGNORE INTO user_notifications (
+        id, uid, category, title, body, url, actionType, entityId, avatar, dedupeKey, isRead, createdAt
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`
+    )
+    .run(
+      notifId,
+      targetUid,
+      input.category,
+      clampString(input.title, 140),
+      clampString(input.body, 320),
+      clampString(input.url, 300) || '/',
+      clampString(input.actionType || '', 60),
+      clampString(input.entityId || '', 120),
+      safeImageDataOrUrl(input.avatar) || '',
+      input.dedupeKey,
+      nowIso
+    );
+
+  const subscriptions = sqlite
+    .prepare('SELECT id, endpoint, p256dh, auth FROM push_subscriptions WHERE uid = ?')
+    .all(targetUid) as Array<{ id: string; endpoint: string; p256dh: string; auth: string }>;
+
+  if (subscriptions.length === 0) {
+    sqlite
+      .prepare("UPDATE push_delivery_log SET status = 'inbox_only' WHERE dedupeKey = ?")
+      .run(input.dedupeKey);
+    return { delivered: 0, stored: true, skippedReason: 'no_push_subscription' };
+  }
+
+  const payload = JSON.stringify({
+    id: notifId,
+    category: input.category,
+    title: clampString(input.title, 140),
+    body: clampString(input.body, 320),
+    url: clampString(input.url, 300) || '/',
+    actionType: input.actionType || '',
+    entityId: input.entityId || '',
+    dedupeKey: input.dedupeKey,
+    createdAt: nowIso,
+  });
+
+  let delivered = 0;
+  for (const sub of subscriptions) {
+    try {
+      await webpush.sendNotification(
+        {
+          endpoint: sub.endpoint,
+          keys: {
+            p256dh: sub.p256dh,
+            auth: sub.auth,
+          },
+        },
+        payload,
+        { TTL: 86400, urgency: 'high' }
+      );
+      delivered += 1;
+    } catch (err: any) {
+      const statusCode = Number(err?.statusCode || 0);
+      if (statusCode === 404 || statusCode === 410) {
+        sqlite.prepare('DELETE FROM push_subscriptions WHERE endpoint = ?').run(sub.endpoint);
+      } else {
+        console.warn(`WebPush delivery warning (${statusCode || 'network'}):`, err?.message || err);
+      }
+    }
+  }
+
+  sqlite
+    .prepare('UPDATE push_delivery_log SET status = ? WHERE dedupeKey = ?')
+    .run(delivered > 0 ? 'pushed' : 'inbox_only', input.dedupeKey);
+
+  return { delivered, stored: true };
+}
+
+function notifyUsersForNewGig(gig: {
+  id: string;
+  title: string;
+  company: string;
+  pay: number;
+  location: string;
+  experienceNeeded: string;
+  lat: number;
+  lng: number;
+  uid: string;
+  ownerAvatar: string;
+}) {
+  const candidateRows = sqlite
+    .prepare(
+      `SELECT DISTINCT uid FROM (
+        SELECT uid FROM push_subscriptions
+        UNION
+        SELECT uid FROM notification_preferences
+        UNION
+        SELECT uid FROM seekers
+      )`
+    )
+    .all() as Array<{ uid: string }>;
+
+  const gigText = `${gig.title} ${gig.experienceNeeded} ${gig.location} ${gig.company}`.toLowerCase();
+
+  for (const row of candidateRows) {
+    const candidateUid = String(row.uid || '');
+    if (!candidateUid || candidateUid === gig.uid) continue;
+
+    const prefs = getOrCreateNotificationPreferences(candidateUid);
+    if (!prefs.new_gigs) continue;
+
+    // Check keyword match if user saved interest keywords
+    const keywords = prefs.interestKeywords
+      .split(',')
+      .map((k) => k.trim().toLowerCase())
+      .filter(Boolean);
+    const matchesKeywords = keywords.length > 0 && keywords.some((kw) => gigText.includes(kw));
+
+    // Check location match using user's push subscription coords or seeker coords
+    const subCoords = sqlite
+      .prepare('SELECT lastLat, lastLng FROM push_subscriptions WHERE uid = ? AND lastLat IS NOT NULL AND lastLng IS NOT NULL ORDER BY updatedAt DESC LIMIT 1')
+      .get(candidateUid) as { lastLat?: number; lastLng?: number } | undefined;
+    const seekerRow = sqlite
+      .prepare('SELECT trade, role, experience, lat, lng FROM seekers WHERE uid = ? LIMIT 1')
+      .get(candidateUid) as { trade?: string; role?: string; experience?: string; lat?: number; lng?: number } | undefined;
+
+    const userLat = Number.isFinite(Number(subCoords?.lastLat))
+      ? Number(subCoords?.lastLat)
+      : Number.isFinite(Number(seekerRow?.lat))
+      ? Number(seekerRow?.lat)
+      : null;
+    const userLng = Number.isFinite(Number(subCoords?.lastLng))
+      ? Number(subCoords?.lastLng)
+      : Number.isFinite(Number(seekerRow?.lng))
+      ? Number(seekerRow?.lng)
+      : null;
+
+    const withinRadius =
+      userLat !== null && userLng !== null
+        ? haversineKm(userLat, userLng, gig.lat, gig.lng) <= Math.max(5, prefs.radiusKm || 50)
+        : false;
+
+    const seekerTradeTerms = `${seekerRow?.trade || ''} ${seekerRow?.role || ''}`
+      .toLowerCase()
+      .split(/\s+/)
+      .filter((w) => w.length >= 3);
+    const matchesSeekerTrade = seekerTradeTerms.some((term) => gigText.includes(term));
+
+    // Match if keywords match, seeker trade matches, nearby location matches, or user has general alerts with no strict filters
+    const hasFilter = keywords.length > 0 || (userLat !== null && userLng !== null);
+    if (matchesKeywords || matchesSeekerTrade || withinRadius || !hasFilter) {
+      void sendPushToUser({
+        uid: candidateUid,
+        category: 'new_gigs',
+        title: `New Gig Nearby: ${gig.title}`,
+        body: `${gig.company} • $${gig.pay} in ${gig.location}`,
+        url: `/?open=gigs&entityId=${encodeURIComponent(gig.id)}`,
+        actionType: 'open_gig',
+        entityId: gig.id,
+        avatar: gig.ownerAvatar,
+        dedupeKey: `new_gig:${gig.id}:${candidateUid}`,
+      });
+    }
+  }
+}
+
+function getAdminUids(): string[] {
+  const fromSubs = sqlite
+    .prepare('SELECT DISTINCT uid FROM push_subscriptions WHERE LOWER(email) = LOWER(?)')
+    .all(ADMIN_EMAIL) as Array<{ uid: string }>;
+  const fromVerifs = sqlite
+    .prepare('SELECT DISTINCT uid FROM verifications WHERE LOWER(email) = LOWER(?)')
+    .all(ADMIN_EMAIL) as Array<{ uid: string }>;
+  const set = new Set<string>();
+  for (const r of [...fromSubs, ...fromVerifs]) {
+    if (r.uid) set.add(String(r.uid));
+  }
+  return Array.from(set);
+}
+
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '15mb' }));
 
   const server = http.createServer(app);
   const wss = new WebSocketServer({ server, path: '/ws' });
+
+  wss.on('error', (err) => {
+    console.warn('WSS server warning:', err?.message || err);
+  });
 
   function broadcastSync(collectionName: string, actorUid?: string) {
     const payload = JSON.stringify({
@@ -481,18 +892,222 @@ async function startServer() {
       at: Date.now(),
     });
     wss.clients.forEach((client) => {
-      if (client.readyState === WebSocket.OPEN) {
-        client.send(payload);
+      try {
+        if (client.readyState === WebSocket.OPEN) {
+          client.send(payload);
+        }
+      } catch (err: any) {
+        console.warn('Broadcast send error:', err?.message || err);
       }
     });
   }
 
   wss.on('connection', (ws) => {
-    ws.send(JSON.stringify({ type: 'connected', at: Date.now() }));
+    ws.on('error', (err) => {
+      // Guard against abrupt TCP resets crashing the process
+      console.warn('Client socket warning:', err?.message || err);
+    });
+    try {
+      ws.send(JSON.stringify({ type: 'connected', at: Date.now() }));
+    } catch {
+      // Socket not writable
+    }
   });
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, storage: 'sqlite' });
+  });
+
+  app.get('/sw.js', (_req, res) => {
+    const swPath = path.resolve(process.cwd(), 'public', 'sw.js');
+    if (fs.existsSync(swPath)) {
+      res.type('application/javascript');
+      res.setHeader('Cache-Control', 'no-cache');
+      res.sendFile(swPath);
+      return;
+    }
+    res.status(404).end();
+  });
+
+  app.get('/manifest.webmanifest', (_req, res) => {
+    const manifestPath = path.resolve(process.cwd(), 'public', 'manifest.webmanifest');
+    if (fs.existsSync(manifestPath)) {
+      res.type('application/manifest+json');
+      res.setHeader('Cache-Control', 'no-cache');
+      res.sendFile(manifestPath);
+      return;
+    }
+    res.status(404).end();
+  });
+
+  // Serve public static assets (PWA icons, SVG, manifest) in both dev and prod
+  app.use(express.static(path.resolve(process.cwd(), 'public')));
+
+  // --- Web Push & Notification Preferences Endpoints (Authenticated User Only) ---
+  app.get('/api/push/vapid-public-key', (_req, res) => {
+    res.json({ publicKey: vapidConfig.publicKey });
+  });
+
+  app.get('/api/push/status', requireAuth, (req: AuthenticatedRequest, res) => {
+    const authUser = req.authUser!;
+    const endpointParam = clampString(req.query?.endpoint, 1000);
+    const subRows = sqlite
+      .prepare('SELECT id, endpoint, userAgent, updatedAt FROM push_subscriptions WHERE uid = ? ORDER BY updatedAt DESC')
+      .all(authUser.uid) as Array<{ id: string; endpoint: string; userAgent: string; updatedAt: string }>;
+    const currentDeviceSubscribed = endpointParam
+      ? subRows.some((s) => s.endpoint === endpointParam)
+      : false;
+    const preferences = getOrCreateNotificationPreferences(authUser.uid);
+    res.json({
+      subscribedCount: subRows.length,
+      currentDeviceSubscribed,
+      preferences,
+    });
+  });
+
+  app.post('/api/push/subscribe', requireAuth, (req: AuthenticatedRequest, res) => {
+    const authUser = req.authUser!;
+    const subscription = req.body?.subscription;
+    const endpoint = clampString(subscription?.endpoint, 2000);
+    const p256dh = clampString(subscription?.keys?.p256dh, 500);
+    const auth = clampString(subscription?.keys?.auth, 500);
+    const userAgent = clampString(req.headers['user-agent'] || '', 300);
+    const latNum = Number(req.body?.lat);
+    const lngNum = Number(req.body?.lng);
+    const lastLat = Number.isFinite(latNum) ? latNum : null;
+    const lastLng = Number.isFinite(lngNum) ? lngNum : null;
+
+    if (!endpoint || !isValidPushEndpoint(endpoint) || !p256dh || !auth) {
+      res.status(400).json({ error: 'Valid HTTPS Web Push subscription with keys is required.' });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const id = crypto.randomUUID();
+    // Upsert by unique endpoint so switching accounts on one browser binds alerts strictly to the active authenticated uid
+    sqlite
+      .prepare(
+        `INSERT INTO push_subscriptions (id, uid, email, endpoint, p256dh, auth, userAgent, lastLat, lastLng, createdAt, updatedAt)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(endpoint) DO UPDATE SET
+           uid = excluded.uid,
+           email = excluded.email,
+           p256dh = excluded.p256dh,
+           auth = excluded.auth,
+           userAgent = excluded.userAgent,
+           lastLat = COALESCE(excluded.lastLat, push_subscriptions.lastLat),
+           lastLng = COALESCE(excluded.lastLng, push_subscriptions.lastLng),
+           updatedAt = excluded.updatedAt`
+      )
+      .run(id, authUser.uid, authUser.email || '', endpoint, p256dh, auth, userAgent, lastLat, lastLng, nowIso, nowIso);
+
+    const preferences = getOrCreateNotificationPreferences(authUser.uid);
+    if (req.body?.notifyOnEnable === true) {
+      void sendPushToUser({
+        uid: authUser.uid,
+        category: 'subscription_payments',
+        title: 'Offline Push Alerts Enabled',
+        body: 'This device is now subscribed to secure TimeGiG alerts even when the app is closed.',
+        url: '/?open=notifications',
+        actionType: 'open_notifications',
+        entityId: id,
+        dedupeKey: `push_sub_enabled:${authUser.uid}:${nowIso.slice(0, 16)}`,
+      });
+    }
+    res.status(201).json({ ok: true, preferences });
+  });
+
+  app.post('/api/push/unsubscribe', requireAuth, (req: AuthenticatedRequest, res) => {
+    const authUser = req.authUser!;
+    const endpoint = clampString(req.body?.endpoint, 2000);
+    if (!endpoint) {
+      sqlite.prepare('DELETE FROM push_subscriptions WHERE uid = ?').run(authUser.uid);
+      res.json({ ok: true });
+      return;
+    }
+    sqlite.prepare('DELETE FROM push_subscriptions WHERE endpoint = ? AND uid = ?').run(endpoint, authUser.uid);
+    res.json({ ok: true });
+  });
+
+  app.get('/api/push/preferences', requireAuth, (req: AuthenticatedRequest, res) => {
+    const authUser = req.authUser!;
+    res.json({ preferences: getOrCreateNotificationPreferences(authUser.uid) });
+  });
+
+  app.put('/api/push/preferences', requireAuth, (req: AuthenticatedRequest, res) => {
+    const authUser = req.authUser!;
+    const current = getOrCreateNotificationPreferences(authUser.uid);
+    const body = req.body || {};
+
+    const nextNewGigs = typeof body.new_gigs === 'boolean' ? (body.new_gigs ? 1 : 0) : (current.new_gigs ? 1 : 0);
+    const nextHiringRequests = typeof body.hiring_requests === 'boolean' ? (body.hiring_requests ? 1 : 0) : (current.hiring_requests ? 1 : 0);
+    const nextAppUpdates = typeof body.application_updates === 'boolean' ? (body.application_updates ? 1 : 0) : (current.application_updates ? 1 : 0);
+    const nextSeekerApps = typeof body.seeker_applications === 'boolean' ? (body.seeker_applications ? 1 : 0) : (current.seeker_applications ? 1 : 0);
+    const nextAccountVerif = typeof body.account_verification === 'boolean' ? (body.account_verification ? 1 : 0) : (current.account_verification ? 1 : 0);
+    const nextSubPayments = typeof body.subscription_payments === 'boolean' ? (body.subscription_payments ? 1 : 0) : (current.subscription_payments ? 1 : 0);
+    const nextKeywords = typeof body.interestKeywords === 'string' ? clampString(body.interestKeywords, 300) : current.interestKeywords;
+    const rawRadius = Number(body.radiusKm);
+    const nextRadius = Number.isFinite(rawRadius) ? Math.min(500, Math.max(5, rawRadius)) : current.radiusKm;
+    const nowIso = new Date().toISOString();
+
+    sqlite
+      .prepare(
+        `INSERT INTO notification_preferences (
+          uid, new_gigs, hiring_requests, application_updates, seeker_applications,
+          account_verification, subscription_payments, interestKeywords, radiusKm, updatedAt
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(uid) DO UPDATE SET
+          new_gigs = excluded.new_gigs,
+          hiring_requests = excluded.hiring_requests,
+          application_updates = excluded.application_updates,
+          seeker_applications = excluded.seeker_applications,
+          account_verification = excluded.account_verification,
+          subscription_payments = excluded.subscription_payments,
+          interestKeywords = excluded.interestKeywords,
+          radiusKm = excluded.radiusKm,
+          updatedAt = excluded.updatedAt`
+      )
+      .run(
+        authUser.uid,
+        nextNewGigs,
+        nextHiringRequests,
+        nextAppUpdates,
+        nextSeekerApps,
+        nextAccountVerif,
+        nextSubPayments,
+        nextKeywords,
+        nextRadius,
+        nowIso
+      );
+
+    res.json({ preferences: getOrCreateNotificationPreferences(authUser.uid) });
+  });
+
+  app.get('/api/notifications', requireAuth, (req: AuthenticatedRequest, res) => {
+    const authUser = req.authUser!;
+    const rows = sqlite
+      .prepare('SELECT * FROM user_notifications WHERE uid = ? ORDER BY createdAt DESC LIMIT 50')
+      .all(authUser.uid) as Record<string, unknown>[];
+    res.json({
+      items: rows.map((r) => ({
+        ...r,
+        isRead: Boolean(r.isRead),
+      })),
+    });
+  });
+
+  app.patch('/api/notifications/:id/read', requireAuth, (req: AuthenticatedRequest, res) => {
+    const authUser = req.authUser!;
+    sqlite
+      .prepare('UPDATE user_notifications SET isRead = 1 WHERE id = ? AND uid = ?')
+      .run(req.params.id, authUser.uid);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/notifications/read-all', requireAuth, (req: AuthenticatedRequest, res) => {
+    const authUser = req.authUser!;
+    sqlite.prepare('UPDATE user_notifications SET isRead = 1 WHERE uid = ?').run(authUser.uid);
+    res.json({ ok: true });
   });
 
   // Public bootstrap data for map markers and community directories
@@ -556,6 +1171,23 @@ async function startServer() {
       .run(id, authUser.uid, email, idType, selfieUrl, frontIdUrl, backIdUrl, status, createdAt);
 
     broadcastSync('verifications', authUser.uid);
+    if (status === 'pending') {
+      for (const adminUid of getAdminUids()) {
+        if (adminUid !== authUser.uid) {
+          void sendPushToUser({
+            uid: adminUid,
+            category: 'account_verification',
+            title: 'New Account Verification Submitted',
+            body: `${email || 'A user'} submitted ${idType} for review.`,
+            url: `/?open=admin&entityId=${encodeURIComponent(id)}`,
+            actionType: 'open_verification',
+            entityId: id,
+            avatar: selfieUrl,
+            dedupeKey: `verif_submitted:${id}:${adminUid}`,
+          });
+        }
+      }
+    }
     res.status(201).json({
       item: { id, uid: authUser.uid, email, idType, selfieUrl, frontIdUrl, backIdUrl, status, createdAt },
     });
@@ -572,12 +1204,31 @@ async function startServer() {
       res.status(400).json({ error: 'Invalid verification status.' });
       return;
     }
-    const result = sqlite.prepare('UPDATE verifications SET status = ? WHERE id = ?').run(status, req.params.id);
-    if (result.changes === 0) {
+    const existingVerif = sqlite
+      .prepare('SELECT id, uid, idType, selfieUrl FROM verifications WHERE id = ?')
+      .get(req.params.id) as { id: string; uid: string; idType: string; selfieUrl: string } | undefined;
+    if (!existingVerif) {
       res.status(404).json({ error: 'Verification submission not found.' });
       return;
     }
+    sqlite.prepare('UPDATE verifications SET status = ? WHERE id = ?').run(status, req.params.id);
     broadcastSync('verifications', authUser.uid);
+
+    void sendPushToUser({
+      uid: existingVerif.uid,
+      category: 'account_verification',
+      title: status === 'approved' ? 'Account Verification Approved!' : 'Account Verification Rejected',
+      body:
+        status === 'approved'
+          ? `Your ${existingVerif.idType} verification is approved. Verified badge is now active.`
+          : `Your ${existingVerif.idType} verification needs attention. Please resubmit clear ID photos.`,
+      url: `/?open=profile&entityId=${encodeURIComponent(existingVerif.id)}`,
+      actionType: 'open_profile',
+      entityId: existingVerif.id,
+      avatar: existingVerif.selfieUrl,
+      dedupeKey: `verif_status:${existingVerif.id}:${status}`,
+    });
+
     res.json({ ok: true });
   });
 
@@ -752,6 +1403,18 @@ async function startServer() {
       );
 
     broadcastSync('gigs', authUser.uid);
+    notifyUsersForNewGig({
+      id,
+      title,
+      company,
+      pay,
+      location,
+      experienceNeeded,
+      lat,
+      lng,
+      uid: authUser.uid,
+      ownerAvatar,
+    });
     res.status(201).json({
       item: {
         id,
@@ -1077,6 +1740,17 @@ async function startServer() {
       );
 
     broadcastSync('hire_requests', authUser.uid);
+    void sendPushToUser({
+      uid: seekerUid,
+      category: 'hiring_requests',
+      title: `New Hiring Request from ${ownerName}`,
+      body: `${String(seekerRow.trade || seekerRow.role)} • $${Number(seekerRow.rate)}/hr at ${destLabel}`,
+      url: `/?open=seekers&entityId=${encodeURIComponent(id)}`,
+      actionType: 'open_hire_request',
+      entityId: id,
+      avatar: ownerAvatar,
+      dedupeKey: `hire_request_created:${id}`,
+    });
     const createdRow = sqlite.prepare('SELECT * FROM hire_requests WHERE id = ?').get(id) as Record<string, unknown>;
     res.status(201).json({ item: mapHireRow(createdRow) });
   });
@@ -1193,6 +1867,58 @@ async function startServer() {
     if (touchSeekers) {
       broadcastSync('seekers', authUser.uid);
     }
+
+    if (body.status === 'accepted') {
+      void sendPushToUser({
+        uid: String(existing.ownerUid),
+        category: 'application_updates',
+        title: `Request Accepted: ${String(existing.seekerName)}`,
+        body: `${String(existing.seekerName)} accepted your hire request for ${String(existing.destLabel)}.`,
+        url: `/?open=seekers&entityId=${encodeURIComponent(req.params.id)}`,
+        actionType: 'open_hire_request',
+        entityId: req.params.id,
+        avatar: String(existing.seekerAvatar || ''),
+        dedupeKey: `hire_request_accepted:${req.params.id}`,
+      });
+    } else if (body.status === 'declined') {
+      void sendPushToUser({
+        uid: String(existing.ownerUid),
+        category: 'application_updates',
+        title: `Request Declined: ${String(existing.seekerName)}`,
+        body: `${String(existing.seekerName)} could not take your hiring request right now.`,
+        url: `/?open=seekers&entityId=${encodeURIComponent(req.params.id)}`,
+        actionType: 'open_hire_request',
+        entityId: req.params.id,
+        avatar: String(existing.seekerAvatar || ''),
+        dedupeKey: `hire_request_declined:${req.params.id}`,
+      });
+    } else if (body.status === 'cancelled') {
+      const targetUid = isOwner ? String(existing.seekerUid) : String(existing.ownerUid);
+      const actorName = isOwner ? String(existing.ownerName) : String(existing.seekerName);
+      void sendPushToUser({
+        uid: targetUid,
+        category: 'hiring_requests',
+        title: `Hire Request Cancelled`,
+        body: `${actorName} cancelled the hire request${body.cancelReason ? `: ${clampString(body.cancelReason, 120)}` : '.'}`,
+        url: `/?open=seekers&entityId=${encodeURIComponent(req.params.id)}`,
+        actionType: 'open_hire_request',
+        entityId: req.params.id,
+        dedupeKey: `hire_request_cancelled:${req.params.id}:${targetUid}`,
+      });
+    } else if (body.status === 'completed') {
+      void sendPushToUser({
+        uid: String(existing.seekerUid),
+        category: 'subscription_payments',
+        title: `Payment & Completion Receipt: $${Number(existing.rate)}`,
+        body: `${String(existing.ownerName)} marked the hire completed (${Number(body.rating)}★ rating).`,
+        url: `/?open=seekers&entityId=${encodeURIComponent(req.params.id)}`,
+        actionType: 'open_hire_request',
+        entityId: req.params.id,
+        avatar: String(existing.ownerAvatar || ''),
+        dedupeKey: `hire_request_completed:${req.params.id}`,
+      });
+    }
+
     const updatedRow = sqlite.prepare('SELECT * FROM hire_requests WHERE id = ?').get(req.params.id) as Record<string, unknown>;
     res.json({ item: mapHireRow(updatedRow) });
   });
@@ -1303,6 +2029,19 @@ async function startServer() {
       );
 
     broadcastSync('gig_applications', authUser.uid);
+    if (ownerUid) {
+      void sendPushToUser({
+        uid: ownerUid,
+        category: 'seeker_applications',
+        title: `New Seeker Application: ${String(gigRow.title)}`,
+        body: `${applicantName} applied for $${Number(gigRow.pay)} in ${String(gigRow.location)}.`,
+        url: `/?open=gigs&entityId=${encodeURIComponent(id)}`,
+        actionType: 'open_gig_application',
+        entityId: id,
+        avatar: applicantAvatar,
+        dedupeKey: `gig_application_created:${id}`,
+      });
+    }
     const createdRow = sqlite.prepare('SELECT * FROM gig_applications WHERE id = ?').get(id) as Record<string, unknown>;
     res.status(201).json({ item: mapGigApplicationRow(createdRow) });
   });
@@ -1369,6 +2108,17 @@ async function startServer() {
         sqlite.prepare("UPDATE gigs SET status = 'open' WHERE id = ?").run(String(existing.gigId));
         touchGigs = true;
       }
+      const targetUid = isOwner ? String(existing.applicantUid) : String(existing.ownerUid);
+      void sendPushToUser({
+        uid: targetUid,
+        category: 'application_updates',
+        title: `Gig Update: ${String(existing.gigTitle)} Cancelled`,
+        body: `${actorName} cancelled the gig${reason ? `: ${reason}` : '.'}`,
+        url: `/?open=gigs&entityId=${encodeURIComponent(req.params.id)}`,
+        actionType: 'open_gig_application',
+        entityId: req.params.id,
+        dedupeKey: `gig_app_cancelled:${req.params.id}:${targetUid}`,
+      });
     } else if (body.status === 'completed') {
       if (!isOwner) {
         res.status(403).json({ error: 'Only the Gig Owner can mark a gig completed and rate the worker.' });
@@ -1428,6 +2178,13 @@ async function startServer() {
       return;
     }
 
+    let declinedOthers: Array<{ id: string; applicantUid: string }> = [];
+    if (body.status === 'accepted') {
+      declinedOthers = sqlite
+        .prepare("SELECT id, applicantUid FROM gig_applications WHERE gigId = ? AND id != ? AND status = 'declined'")
+        .all(String(existing.gigId), req.params.id) as Array<{ id: string; applicantUid: string }>;
+    }
+
     broadcastSync('gig_applications', authUser.uid);
     if (touchGigs) {
       broadcastSync('gigs', authUser.uid);
@@ -1435,6 +2192,59 @@ async function startServer() {
     if (touchSeekers) {
       broadcastSync('seekers', authUser.uid);
     }
+
+    if (body.status === 'accepted') {
+      void sendPushToUser({
+        uid: String(existing.applicantUid),
+        category: 'application_updates',
+        title: `Application Approved: ${String(existing.gigTitle)}`,
+        body: `${String(existing.ownerName)} accepted you for $${Number(existing.gigPay)} at ${String(existing.destLabel)}.`,
+        url: `/?open=gigs&entityId=${encodeURIComponent(req.params.id)}`,
+        actionType: 'open_gig_application',
+        entityId: req.params.id,
+        avatar: String(existing.ownerAvatar || ''),
+        dedupeKey: `gig_app_accepted:${req.params.id}`,
+      });
+      for (const other of declinedOthers) {
+        if (other.applicantUid && other.applicantUid !== String(existing.applicantUid)) {
+          void sendPushToUser({
+            uid: other.applicantUid,
+            category: 'application_updates',
+            title: `Application Update: ${String(existing.gigTitle)}`,
+            body: `Another seeker was selected for ${String(existing.gigTitle)}. Browse nearby open gigs.`,
+            url: `/?open=gigs`,
+            actionType: 'open_gigs',
+            entityId: String(existing.gigId),
+            dedupeKey: `gig_app_declined:${other.id}`,
+          });
+        }
+      }
+    } else if (body.status === 'declined') {
+      void sendPushToUser({
+        uid: String(existing.applicantUid),
+        category: 'application_updates',
+        title: `Application Declined: ${String(existing.gigTitle)}`,
+        body: `${String(existing.ownerName)} declined your application for ${String(existing.gigTitle)}.`,
+        url: `/?open=gigs`,
+        actionType: 'open_gigs',
+        entityId: String(existing.gigId),
+        avatar: String(existing.ownerAvatar || ''),
+        dedupeKey: `gig_app_declined:${req.params.id}`,
+      });
+    } else if (body.status === 'completed') {
+      void sendPushToUser({
+        uid: String(existing.applicantUid),
+        category: 'subscription_payments',
+        title: `Gig Payment Confirmed: $${Number(existing.gigPay)}`,
+        body: `${String(existing.ownerName)} marked ${String(existing.gigTitle)} completed (${Number(body.rating)}★).`,
+        url: `/?open=gigs&entityId=${encodeURIComponent(req.params.id)}`,
+        actionType: 'open_gig_application',
+        entityId: req.params.id,
+        avatar: String(existing.ownerAvatar || ''),
+        dedupeKey: `gig_app_completed:${req.params.id}`,
+      });
+    }
+
     const updatedRow = sqlite.prepare('SELECT * FROM gig_applications WHERE id = ?').get(req.params.id) as Record<string, unknown>;
     res.json({ item: mapGigApplicationRow(updatedRow) });
   });
@@ -1551,6 +2361,19 @@ async function startServer() {
       );
 
     broadcastSync('marketplace_orders', authUser.uid);
+    if (sellerUid) {
+      void sendPushToUser({
+        uid: sellerUid,
+        category: 'seeker_applications',
+        title: `New ${intent === 'view' ? 'Viewing' : 'Buy'} Request: ${String(itemRow.title)}`,
+        body: `${buyerName} wants to ${intent === 'view' ? 'inspect' : 'buy'} this item ($${Number(itemRow.price)}).`,
+        url: `/?open=marketplace&entityId=${encodeURIComponent(id)}`,
+        actionType: 'open_marketplace_order',
+        entityId: id,
+        avatar: buyerAvatar,
+        dedupeKey: `market_order_created:${id}`,
+      });
+    }
     const createdRow = sqlite.prepare('SELECT * FROM marketplace_orders WHERE id = ?').get(id) as Record<string, unknown>;
     res.status(201).json({ item: mapMarketplaceOrderRow(createdRow) });
   });
@@ -1662,8 +2485,55 @@ async function startServer() {
     if (touchMarketplace) {
       broadcastSync('marketplace', authUser.uid);
     }
+
+    if (body.status === 'accepted') {
+      void sendPushToUser({
+        uid: String(existing.buyerUid),
+        category: 'application_updates',
+        title: `Meetup Accepted: ${String(existing.itemTitle)}`,
+        body: `${String(existing.sellerName)} accepted your ${String(existing.intent)} request at ${String(existing.destLabel)}.`,
+        url: `/?open=marketplace&entityId=${encodeURIComponent(req.params.id)}`,
+        actionType: 'open_marketplace_order',
+        entityId: req.params.id,
+        avatar: String(existing.sellerAvatar || ''),
+        dedupeKey: `market_order_accepted:${req.params.id}`,
+      });
+    } else if (body.status === 'declined') {
+      void sendPushToUser({
+        uid: String(existing.buyerUid),
+        category: 'application_updates',
+        title: `Meetup Declined: ${String(existing.itemTitle)}`,
+        body: `${String(existing.sellerName)} declined your request for ${String(existing.itemTitle)}.`,
+        url: `/?open=marketplace`,
+        actionType: 'open_marketplace',
+        entityId: String(existing.itemId),
+        avatar: String(existing.sellerAvatar || ''),
+        dedupeKey: `market_order_declined:${req.params.id}`,
+      });
+    } else if (body.status === 'completed') {
+      void sendPushToUser({
+        uid: String(existing.buyerUid),
+        category: 'subscription_payments',
+        title: `Transaction Completed: ${String(existing.itemTitle)}`,
+        body: `${String(existing.sellerName)} confirmed completion ($${Number(existing.itemPrice)} • ${Number(body.rating)}★).`,
+        url: `/?open=marketplace&entityId=${encodeURIComponent(req.params.id)}`,
+        actionType: 'open_marketplace_order',
+        entityId: req.params.id,
+        avatar: String(existing.sellerAvatar || ''),
+        dedupeKey: `market_order_completed:${req.params.id}`,
+      });
+    }
+
     const updatedRow = sqlite.prepare('SELECT * FROM marketplace_orders WHERE id = ?').get(req.params.id) as Record<string, unknown>;
     res.json({ item: mapMarketplaceOrderRow(updatedRow) });
+  });
+
+  // Global API error handler
+  app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
+    console.warn('API error caught safely:', err?.message || err);
+    if (!res.headersSent) {
+      res.status(err?.status || 500).json({ error: err?.message || 'Internal server error' });
+    }
   });
 
   // Vite dev middleware or production static serving

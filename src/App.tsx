@@ -70,29 +70,52 @@ import {
   Coins,
   Pencil,
   Trash2,
-  Settings
+  Settings,
+  Download,
+  WifiOff,
+  SlidersHorizontal
 } from 'lucide-react';
 
 // Initialize Firebase Authentication only (user & app data is stored in our server SQLite database)
 const app = initializeApp(firebaseConfig);
 export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
+googleProvider.setCustomParameters({
+  prompt: 'select_account'
+});
 
-async function apiRequest<T = any>(url: string, options: RequestInit = {}): Promise<T> {
+async function apiRequest<T = any>(url: string, options: RequestInit = {}, retries = 2): Promise<T> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     ...((options.headers as Record<string, string>) || {})
   };
   if (auth.currentUser) {
-    const token = await auth.currentUser.getIdToken();
-    headers['Authorization'] = `Bearer ${token}`;
+    try {
+      const token = await auth.currentUser.getIdToken();
+      headers['Authorization'] = `Bearer ${token}`;
+    } catch {
+      // Proceed without token if refresh is temporarily pending
+    }
   }
-  const res = await fetch(url, { ...options, headers });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error(data?.error || `Request failed (${res.status})`);
+
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      const res = await fetch(url, { ...options, headers });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data?.error || `Request failed (${res.status})`);
+      }
+      return data as T;
+    } catch (err: any) {
+      const isNetworkError = err?.name === 'TypeError' || err?.message?.includes('fetch') || err?.message?.includes('Failed');
+      if (attempt < retries && isNetworkError) {
+        await new Promise((resolve) => setTimeout(resolve, 500 * (attempt + 1)));
+        continue;
+      }
+      throw err;
+    }
   }
-  return data as T;
+  throw new Error('Request failed after retries');
 }
 
 interface SearchResult {
@@ -466,12 +489,75 @@ function formatCurrencyAmount(amount: number, currencyCode: string): string {
 
 interface NotificationAlert {
   id: string;
-  type: 'gig' | 'marketplace' | 'seeker' | 'hire' | 'gig_app' | 'market_order';
+  type: 'gig' | 'marketplace' | 'seeker' | 'hire' | 'gig_app' | 'market_order' | 'verification' | 'payment';
+  category?: NotificationCategoryKey;
   title: string;
   subtitle: string;
   avatar?: string;
+  url?: string;
+  entityId?: string;
   createdAt: string;
   read: boolean;
+}
+
+type NotificationCategoryKey =
+  | 'new_gigs'
+  | 'hiring_requests'
+  | 'application_updates'
+  | 'seeker_applications'
+  | 'account_verification'
+  | 'subscription_payments';
+
+interface NotificationPreferencesState {
+  new_gigs: boolean;
+  hiring_requests: boolean;
+  application_updates: boolean;
+  seeker_applications: boolean;
+  account_verification: boolean;
+  subscription_payments: boolean;
+  interestKeywords: string;
+  radiusKm: number;
+}
+
+const DEFAULT_NOTIFICATION_PREFERENCES: NotificationPreferencesState = {
+  new_gigs: true,
+  hiring_requests: true,
+  application_updates: true,
+  seeker_applications: true,
+  account_verification: true,
+  subscription_payments: true,
+  interestKeywords: '',
+  radiusKm: 50,
+};
+
+function urlBase64ToUint8Array(base64String: string): Uint8Array {
+  const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+  const rawData = window.atob(base64);
+  const outputArray = new Uint8Array(rawData.length);
+  for (let i = 0; i < rawData.length; ++i) {
+    outputArray[i] = rawData.charCodeAt(i);
+  }
+  return outputArray;
+}
+
+function mapCategoryToAlertType(category?: string): NotificationAlert['type'] {
+  switch (category) {
+    case 'new_gigs':
+      return 'gig';
+    case 'hiring_requests':
+      return 'hire';
+    case 'application_updates':
+      return 'gig_app';
+    case 'seeker_applications':
+      return 'seeker';
+    case 'account_verification':
+      return 'verification';
+    case 'subscription_payments':
+      return 'payment';
+    default:
+      return 'gig';
+  }
 }
 
 // Floating Wallpaper Tools Component
@@ -810,6 +896,7 @@ export default function App() {
   const userMarkerRef = useRef<L.Marker | null>(null);
   const accuracyCircleRef = useRef<L.Circle | null>(null);
   const searchMarkerRef = useRef<L.Marker | null>(null);
+  const userCoordsRef = useRef<{ lat: number; lng: number } | null>(null);
 
   const [locationStatus, setLocationStatus] = useState<'idle' | 'locating' | 'live' | 'error'>('idle');
   const [isSatellite, setIsSatellite] = useState(true);
@@ -836,7 +923,103 @@ export default function App() {
     localStorage.setItem('mapsphere_notif_sound', JSON.stringify(notificationSoundEnabled));
   }, [notificationSoundEnabled]);
 
-  const [notificationsFeed, setNotificationsFeed] = useState<NotificationAlert[]>([]);
+  const [offlineAlertsEnabled, setOfflineAlertsEnabled] = useState<boolean>(() => {
+    const saved = localStorage.getItem('mapsphere_offline_alerts');
+    return saved !== null ? JSON.parse(saved) : true;
+  });
+  const offlineAlertsEnabledRef = useRef<boolean>(offlineAlertsEnabled);
+  useEffect(() => {
+    offlineAlertsEnabledRef.current = offlineAlertsEnabled;
+    localStorage.setItem('mapsphere_offline_alerts', JSON.stringify(offlineAlertsEnabled));
+  }, [offlineAlertsEnabled]);
+
+  const [notifPermission, setNotifPermission] = useState<NotificationPermission | 'unsupported'>(() => {
+    return typeof window !== 'undefined' && 'Notification' in window ? Notification.permission : 'unsupported';
+  });
+  const [pushSubscribed, setPushSubscribed] = useState<boolean>(false);
+  const [isUpdatingPush, setIsUpdatingPush] = useState<boolean>(false);
+  const [showNotifConsentModal, setShowNotifConsentModal] = useState<boolean>(false);
+  const [notifViewMode, setNotifViewMode] = useState<'feed' | 'preferences'>('feed');
+  const [notificationPrefs, setNotificationPrefs] = useState<NotificationPreferencesState>(DEFAULT_NOTIFICATION_PREFERENCES);
+  const [isSavingPrefs, setIsSavingPrefs] = useState<boolean>(false);
+  const [isOnline, setIsOnline] = useState<boolean>(() => (typeof navigator !== 'undefined' ? navigator.onLine : true));
+  const [deferredInstallPrompt, setDeferredInstallPrompt] = useState<any>(null);
+  const [isAppInstalled, setIsAppInstalled] = useState<boolean>(false);
+  const [showIOSInstallGuide, setShowIOSInstallGuide] = useState<boolean>(false);
+
+  const isIOSDevice =
+    typeof navigator !== 'undefined' &&
+    /iphone|ipad|ipod/i.test(navigator.userAgent) &&
+    !(window as any).MSStream;
+
+  useEffect(() => {
+    const handleOnlineStatus = () => setIsOnline(navigator.onLine);
+    window.addEventListener('online', handleOnlineStatus);
+    window.addEventListener('offline', handleOnlineStatus);
+
+    const isStandalone =
+      typeof window !== 'undefined' &&
+      (window.matchMedia('(display-mode: standalone)').matches || Boolean((navigator as any).standalone));
+    if (isStandalone) setIsAppInstalled(true);
+
+    const handleBeforeInstall = (e: Event) => {
+      e.preventDefault();
+      setDeferredInstallPrompt(e);
+    };
+    const handleAppInstalled = () => {
+      setIsAppInstalled(true);
+      setDeferredInstallPrompt(null);
+      showToast('TimeGiG installed! Background push notifications are ready.');
+    };
+
+    window.addEventListener('beforeinstallprompt', handleBeforeInstall);
+    window.addEventListener('appinstalled', handleAppInstalled);
+    return () => {
+      window.removeEventListener('online', handleOnlineStatus);
+      window.removeEventListener('offline', handleOnlineStatus);
+      window.removeEventListener('beforeinstallprompt', handleBeforeInstall);
+      window.removeEventListener('appinstalled', handleAppInstalled);
+    };
+  }, []);
+
+  const triggerPWAInstall = async () => {
+    playClickSound();
+    if (deferredInstallPrompt) {
+      try {
+        await deferredInstallPrompt.prompt();
+        const result = await deferredInstallPrompt.userChoice;
+        if (result?.outcome === 'accepted') {
+          setIsAppInstalled(true);
+        }
+        setDeferredInstallPrompt(null);
+      } catch {
+        // Ignore user dismiss
+      }
+      return;
+    }
+    if (isIOSDevice && !isAppInstalled) {
+      setShowIOSInstallGuide(true);
+      return;
+    }
+    showToast('To install on Android Chrome: tap browser menu (⋮) → Install app.');
+  };
+
+  useEffect(() => {
+    if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
+      navigator.serviceWorker.register('/sw.js').catch(() => {
+        // Ignore if SW registration is blocked in restricted preview contexts
+      });
+    }
+  }, []);
+
+  const [notificationsFeed, setNotificationsFeed] = useState<NotificationAlert[]>(() => {
+    try {
+      const saved = localStorage.getItem('mapsphere_notif_feed_guest');
+      return saved ? JSON.parse(saved) : [];
+    } catch {
+      return [];
+    }
+  });
   const [isBellRinging, setIsBellRinging] = useState(false);
 
   // User Country & Local Currency Detection (GPS Nominatim -> Browser Timezone / Locale, with Settings override)
@@ -912,12 +1095,379 @@ export default function App() {
     }
   };
 
-  const triggerBellNotification = (alertItem: Omit<NotificationAlert, 'read'>) => {
-    setNotificationsFeed(prev => [{ ...alertItem, read: false }, ...prev].slice(0, 30));
+  const hasSeenAcceptedNotification = (uid: string, key: string): boolean => {
+    try {
+      const raw = localStorage.getItem(`mapsphere_seen_accepted_${uid}`);
+      if (!raw) return false;
+      const arr = JSON.parse(raw) as string[];
+      return Array.isArray(arr) && arr.includes(key);
+    } catch {
+      return false;
+    }
+  };
+
+  const markAcceptedNotificationSeen = (uid: string, key: string) => {
+    try {
+      const raw = localStorage.getItem(`mapsphere_seen_accepted_${uid}`);
+      const arr = raw ? (JSON.parse(raw) as string[]) : [];
+      if (!arr.includes(key)) {
+        const updated = [key, ...arr].slice(0, 200);
+        localStorage.setItem(`mapsphere_seen_accepted_${uid}`, JSON.stringify(updated));
+      }
+    } catch {
+      // Ignore storage quota issues
+    }
+  };
+
+  const navigateFromNotificationPayload = (data: {
+    url?: string;
+    actionType?: string;
+    entityId?: string;
+    category?: string;
+    type?: string;
+    id?: string;
+  }) => {
+    if (data?.id && auth.currentUser) {
+      void apiRequest(`/api/notifications/${encodeURIComponent(data.id)}/read`, { method: 'PATCH' }).catch(() => undefined);
+    }
+
+    let openTarget = '';
+    if (data?.url) {
+      try {
+        const parsed = new URL(data.url, window.location.origin);
+        openTarget = parsed.searchParams.get('open') || '';
+      } catch {
+        // Fallback below
+      }
+    }
+
+    if (openTarget === 'marketplace' || data.type === 'marketplace' || data.type === 'market_order') {
+      setActiveMenuModal(null);
+      setIsMarketplaceOpen(true);
+      return;
+    }
+    if (openTarget === 'gigs' || data.type === 'gig' || data.type === 'gig_app' || data.category === 'new_gigs' || data.category === 'application_updates' || data.category === 'seeker_applications') {
+      setIsMarketplaceOpen(false);
+      setActiveMenuModal('GiGs');
+      return;
+    }
+    if (openTarget === 'seekers' || data.type === 'seeker' || data.type === 'hire' || data.category === 'hiring_requests') {
+      setIsMarketplaceOpen(false);
+      setActiveMenuModal('Seekers');
+      return;
+    }
+    if (openTarget === 'admin') {
+      setIsMarketplaceOpen(false);
+      setActiveMenuModal('Referrals');
+      return;
+    }
+    if (openTarget === 'profile' || data.type === 'verification' || data.category === 'account_verification') {
+      setIsMarketplaceOpen(false);
+      setActiveMenuModal('Profile');
+      return;
+    }
+    if (openTarget === 'notifications' || data.category === 'subscription_payments' || data.type === 'payment') {
+      setIsMarketplaceOpen(false);
+      setNotifViewMode('feed');
+      setActiveMenuModal('Notifications');
+      return;
+    }
+    setIsMarketplaceOpen(false);
+    setActiveMenuModal('Notifications');
+  };
+
+  const syncPushSubscriptionWithServer = async (notifyOnEnable = false): Promise<boolean> => {
+    if (typeof window === 'undefined' || !('serviceWorker' in navigator) || !('PushManager' in window)) {
+      return false;
+    }
+    if (!auth.currentUser || Notification.permission !== 'granted') {
+      setPushSubscribed(false);
+      return false;
+    }
+    try {
+      const reg = await navigator.serviceWorker.ready;
+      let subscription = await reg.pushManager.getSubscription();
+      if (!subscription) {
+        let publicKey = ((import.meta as any).env?.VITE_VAPID_PUBLIC_KEY || '').trim();
+        if (!publicKey) {
+          const vapidRes = await apiRequest<{ publicKey: string }>('/api/push/vapid-public-key');
+          publicKey = (vapidRes?.publicKey || '').trim();
+        }
+        if (!publicKey) return false;
+        subscription = await reg.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: urlBase64ToUint8Array(publicKey) as unknown as BufferSource,
+        });
+      }
+      const subJson = subscription.toJSON();
+      const loc = userCoordsRef.current;
+      const res = await apiRequest<{ ok: boolean; preferences?: NotificationPreferencesState }>('/api/push/subscribe', {
+        method: 'POST',
+        body: JSON.stringify({
+          subscription: subJson,
+          lat: loc?.lat ?? null,
+          lng: loc?.lng ?? null,
+          notifyOnEnable,
+        }),
+      });
+      if (res?.preferences) {
+        setNotificationPrefs({
+          new_gigs: Boolean(res.preferences.new_gigs),
+          hiring_requests: Boolean(res.preferences.hiring_requests),
+          application_updates: Boolean(res.preferences.application_updates),
+          seeker_applications: Boolean(res.preferences.seeker_applications),
+          account_verification: Boolean(res.preferences.account_verification),
+          subscription_payments: Boolean(res.preferences.subscription_payments),
+          interestKeywords: String(res.preferences.interestKeywords || ''),
+          radiusKm: Number(res.preferences.radiusKm || 50),
+        });
+      }
+      setPushSubscribed(true);
+      return true;
+    } catch (err) {
+      console.warn('Web Push subscription sync warning:', err);
+      return false;
+    }
+  };
+
+  const unsubscribeDevicePush = async (uidTokenAlreadyPresent = true) => {
+    try {
+      if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
+        const reg = await navigator.serviceWorker.getRegistration('/sw.js');
+        const sub = reg ? await reg.pushManager.getSubscription() : null;
+        if (sub) {
+          if (uidTokenAlreadyPresent && auth.currentUser) {
+            await apiRequest('/api/push/unsubscribe', {
+              method: 'POST',
+              body: JSON.stringify({ endpoint: sub.endpoint }),
+            }).catch(() => undefined);
+          }
+          await sub.unsubscribe().catch(() => undefined);
+        }
+      }
+    } finally {
+      setPushSubscribed(false);
+    }
+  };
+
+  const loadNotificationPreferencesAndInbox = async () => {
+    if (!auth.currentUser) return;
+    try {
+      const [prefsRes, inboxRes] = await Promise.all([
+        apiRequest<{ preferences: NotificationPreferencesState }>('/api/push/preferences'),
+        apiRequest<{
+          items: Array<{
+            id: string;
+            category: NotificationCategoryKey;
+            title: string;
+            body: string;
+            url: string;
+            entityId?: string;
+            avatar?: string;
+            isRead: boolean;
+            createdAt: string;
+          }>;
+        }>('/api/notifications'),
+      ]);
+      if (prefsRes?.preferences) {
+        setNotificationPrefs({
+          new_gigs: Boolean(prefsRes.preferences.new_gigs),
+          hiring_requests: Boolean(prefsRes.preferences.hiring_requests),
+          application_updates: Boolean(prefsRes.preferences.application_updates),
+          seeker_applications: Boolean(prefsRes.preferences.seeker_applications),
+          account_verification: Boolean(prefsRes.preferences.account_verification),
+          subscription_payments: Boolean(prefsRes.preferences.subscription_payments),
+          interestKeywords: String(prefsRes.preferences.interestKeywords || ''),
+          radiusKm: Number(prefsRes.preferences.radiusKm || 50),
+        });
+      }
+      if (Array.isArray(inboxRes?.items)) {
+        const mappedServerAlerts: NotificationAlert[] = inboxRes.items.map((item) => ({
+          id: item.id,
+          type: mapCategoryToAlertType(item.category),
+          category: item.category,
+          title: item.title,
+          subtitle: item.body,
+          avatar: item.avatar || '',
+          url: item.url,
+          entityId: item.entityId,
+          createdAt: item.createdAt
+            ? new Date(item.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+            : '',
+          read: Boolean(item.isRead),
+        }));
+        setNotificationsFeed((prev) => {
+          const seen = new Set(mappedServerAlerts.map((a) => a.id));
+          const merged = [...mappedServerAlerts, ...prev.filter((p) => !seen.has(p.id))];
+          return merged.slice(0, 50);
+        });
+      }
+    } catch (err) {
+      console.warn('Notification inbox sync notice:', err);
+    }
+  };
+
+  const saveNotificationPreferences = async (patch: Partial<NotificationPreferencesState>) => {
+    const nextPrefs = { ...notificationPrefs, ...patch };
+    setNotificationPrefs(nextPrefs);
+    if (!auth.currentUser) return;
+    setIsSavingPrefs(true);
+    try {
+      const res = await apiRequest<{ preferences: NotificationPreferencesState }>('/api/push/preferences', {
+        method: 'PUT',
+        body: JSON.stringify(nextPrefs),
+      });
+      if (res?.preferences) {
+        setNotificationPrefs({
+          new_gigs: Boolean(res.preferences.new_gigs),
+          hiring_requests: Boolean(res.preferences.hiring_requests),
+          application_updates: Boolean(res.preferences.application_updates),
+          seeker_applications: Boolean(res.preferences.seeker_applications),
+          account_verification: Boolean(res.preferences.account_verification),
+          subscription_payments: Boolean(res.preferences.subscription_payments),
+          interestKeywords: String(res.preferences.interestKeywords || ''),
+          radiusKm: Number(res.preferences.radiusKm || 50),
+        });
+      }
+      showToast('Notification preferences saved.');
+    } catch (err: any) {
+      showToast(err?.message || 'Could not save preferences.');
+    } finally {
+      setIsSavingPrefs(false);
+    }
+  };
+
+  const openPushConsentPrompt = () => {
+    if (typeof window === 'undefined' || !('Notification' in window)) return;
+    if (Notification.permission === 'default') {
+      setShowNotifConsentModal(true);
+    }
+  };
+
+  const showOfflineSystemNotification = async (title: string, body: string, icon?: string, tag?: string) => {
+    if (!offlineAlertsEnabledRef.current) return;
+    if (typeof window === 'undefined' || !('Notification' in window)) return;
+    if (Notification.permission !== 'granted') return;
+
+    const options: NotificationOptions = {
+      body,
+      tag: tag || `mapsphere-${Date.now()}`,
+      icon: icon || '/pwa-192x192.png',
+      badge: '/pwa-192x192.png',
+    };
+
+    try {
+      if ('serviceWorker' in navigator) {
+        const reg = await navigator.serviceWorker.ready.catch(() => null);
+        if (reg && typeof reg.showNotification === 'function') {
+          await reg.showNotification(title, options);
+          return;
+        }
+      }
+      new Notification(title, options);
+    } catch {
+      // Fallback safely ignored if blocked by iframe/browser policy
+    }
+  };
+
+  const requestOfflineNotificationPermission = async (silent = false) => {
+    if (typeof window === 'undefined' || !('Notification' in window)) {
+      setNotifPermission('unsupported');
+      return;
+    }
+    setIsUpdatingPush(true);
+    try {
+      if (Notification.permission === 'granted') {
+        setNotifPermission('granted');
+        setOfflineAlertsEnabled(true);
+        const ok = await syncPushSubscriptionWithServer(!pushSubscribed);
+        if (!silent) showToast(ok ? 'Offline push notifications are active!' : 'Device notifications enabled.');
+        return;
+      }
+      if (Notification.permission === 'denied') {
+        setNotifPermission('denied');
+        if (!silent) showToast('Browser notifications are blocked. Enable them in browser site settings.');
+        return;
+      }
+      const perm = await Notification.requestPermission();
+      setNotifPermission(perm);
+      setShowNotifConsentModal(false);
+      if (perm === 'granted') {
+        setOfflineAlertsEnabled(true);
+        const ok = await syncPushSubscriptionWithServer(true);
+        if (!silent) showToast(ok ? 'Offline push notifications enabled!' : 'Browser notifications enabled!');
+      } else if (!silent) {
+        showToast('Alerts will still appear in your Notifications bell when you open TimeGiG.');
+      }
+    } catch {
+      // Ignore permission request errors
+    } finally {
+      setIsUpdatingPush(false);
+    }
+  };
+
+  const triggerBellNotification = (
+    alertItem: Omit<NotificationAlert, 'read'>,
+    options?: { systemAlert?: boolean }
+  ) => {
+    setNotificationsFeed(prev => {
+      if (prev.some((existing) => existing.id === alertItem.id)) {
+        return prev;
+      }
+      return [{ ...alertItem, read: false }, ...prev].slice(0, 50);
+    });
     setIsBellRinging(true);
     playNotificationBellSound();
     setTimeout(() => setIsBellRinging(false), 1600);
+    if (options?.systemAlert || (typeof document !== 'undefined' && document.hidden)) {
+      void showOfflineSystemNotification(alertItem.title, alertItem.subtitle, alertItem.avatar, alertItem.id);
+    }
   };
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || !('serviceWorker' in navigator)) return;
+    const handleSwMessage = (event: MessageEvent) => {
+      const msg = event.data;
+      if (!msg || typeof msg !== 'object') return;
+      if (msg.type === 'TIMEGIG_NOTIFICATION_CLICK' && msg.data) {
+        navigateFromNotificationPayload(msg.data);
+      } else if (msg.type === 'TIMEGIG_PUSH_RECEIVED' && msg.payload) {
+        const p = msg.payload;
+        triggerBellNotification({
+          id: p.id || `push-${Date.now()}`,
+          type: mapCategoryToAlertType(p.category),
+          category: p.category,
+          title: p.title || 'TimeGiG Update',
+          subtitle: p.body || '',
+          url: p.url || '/',
+          entityId: p.entityId || '',
+          createdAt: p.createdAt
+            ? new Date(p.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+            : new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+        });
+      } else if (msg.type === 'TIMEGIG_PUSH_SUB_CHANGED') {
+        void syncPushSubscriptionWithServer(false);
+      }
+    };
+    navigator.serviceWorker.addEventListener('message', handleSwMessage);
+    return () => {
+      navigator.serviceWorker.removeEventListener('message', handleSwMessage);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const openParam = params.get('open');
+    const entityIdParam = params.get('entityId') || '';
+    if (openParam) {
+      navigateFromNotificationPayload({ url: window.location.pathname + window.location.search, entityId: entityIdParam });
+      params.delete('open');
+      params.delete('entityId');
+      const cleaned = params.toString();
+      window.history.replaceState({}, '', window.location.pathname + (cleaned ? `?${cleaned}` : ''));
+    }
+  }, []);
 
   // Firebase Auth State
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
@@ -935,12 +1485,22 @@ export default function App() {
     localStorage.setItem('mapsphere_user_selfie', userSelfie);
   }, [userSelfie]);
 
+  const DEFAULT_USER_AVATAR = 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=120&h=120&fit=crop&crop=faces';
+
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, (user) => {
       setFirebaseUser(user);
-      if (user?.photoURL) {
-        setUserSelfie(user.photoURL);
+      if (user) {
+        setUserSelfie(user.photoURL || DEFAULT_USER_AVATAR);
+      } else {
+        setUserSelfie(DEFAULT_USER_AVATAR);
+        setShowProfileSettingsModal(false);
       }
+      setSelfieDataUrl('');
+      setFrontIdDataUrl('');
+      setBackIdDataUrl('');
+      setIsEditingVerification(false);
+      setVerificationStep(1);
     });
     return () => unsubscribe();
   }, []);
@@ -949,12 +1509,22 @@ export default function App() {
     playClickSound();
     setAuthError('');
     try {
+      googleProvider.setCustomParameters({
+        prompt: 'select_account'
+      });
       const res = await signInWithPopup(auth, googleProvider);
       if (res.user?.photoURL) {
         setUserSelfie(res.user.photoURL);
       }
+      if (res.user?.email) {
+        showToast(`Signed in as ${res.user.email}`);
+      }
     } catch (err: any) {
-      setAuthError(err.message);
+      if (err?.code === 'auth/popup-closed-by-user' || err?.code === 'auth/cancelled-popup-request') {
+        return;
+      }
+      setAuthError(err?.message || 'Unable to sign in with Google.');
+      showToast(err?.message || 'Unable to sign in with Google.');
     }
   };
 
@@ -978,9 +1548,11 @@ export default function App() {
   const handleSignOut = async () => {
     playClickSound();
     try {
+      await unsubscribeDevicePush(true);
       await signOut(auth);
+      setShowProfileSettingsModal(false);
     } catch (err: any) {
-      console.error(err);
+      console.warn('Sign out warning:', err);
     }
   };
 
@@ -1183,20 +1755,41 @@ export default function App() {
       }
       setMarketplaceItems(nextMarket);
     } catch (err) {
-      console.error('Public data sync error:', err);
+      console.warn('Public data sync notice:', err);
     }
   };
 
   const syncVerifications = async () => {
-    if (!auth.currentUser) {
+    const activeUser = firebaseUserRef.current || auth.currentUser;
+    if (!activeUser) {
       setVerificationsList([]);
       return;
     }
     try {
       const data = await apiRequest<{ items: VerificationSubmission[] }>('/api/verifications');
-      setVerificationsList(data.items || []);
+      const items = data.items || [];
+      const myVerif = items.find(v => v.uid === activeUser.uid);
+      if (myVerif && myVerif.status === 'approved') {
+        const acceptedKey = `verif-approved-${myVerif.id}`;
+        if (!hasSeenAcceptedNotification(activeUser.uid, acceptedKey)) {
+          markAcceptedNotificationSeen(activeUser.uid, acceptedKey);
+          triggerBellNotification(
+            {
+              id: `verif-accepted-${myVerif.id}-${Date.now()}`,
+              type: 'verification',
+              title: 'ID Verification Accepted!',
+              subtitle: 'Your identity verification was approved.',
+              avatar: myVerif.selfieUrl || '',
+              createdAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+            },
+            { systemAlert: true }
+          );
+          showToast('ID Verification Accepted!');
+        }
+      }
+      setVerificationsList(items);
     } catch (err) {
-      console.error('Verifications sync error:', err);
+      console.warn('Verifications sync notice:', err);
     }
   };
 
@@ -1221,6 +1814,25 @@ export default function App() {
             avatar: ownerPhoto,
             createdAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
           });
+        }
+        if (req.ownerUid === activeUser.uid && req.status === 'accepted') {
+          const acceptedKey = `hire-accepted-${req.id}-${req.acceptedAt || '1'}`;
+          if (!hasSeenAcceptedNotification(activeUser.uid, acceptedKey)) {
+            markAcceptedNotificationSeen(activeUser.uid, acceptedKey);
+            const seekerPhoto = req.seekerAvatar || verificationsListRef.current.find(v => v.uid === req.seekerUid)?.selfieUrl || '';
+            triggerBellNotification(
+              {
+                id: `hire-accepted-${req.id}-${Date.now()}`,
+                type: 'hire',
+                title: `${req.seekerName} Accepted Your Hire Request!`,
+                subtitle: `${req.seekerTrade} • ${req.destLabel}`,
+                avatar: seekerPhoto,
+                createdAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+              },
+              { systemAlert: true }
+            );
+            showToast(`${req.seekerName} accepted your hire request!`);
+          }
         }
         if (
           req.status === 'cancelled' &&
@@ -1247,7 +1859,7 @@ export default function App() {
       });
       setHireRequests(items);
     } catch (err) {
-      console.error('Hire requests sync error:', err);
+      console.warn('Hire requests sync notice:', err);
     }
   };
 
@@ -1272,6 +1884,25 @@ export default function App() {
             avatar: applicantPhoto,
             createdAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
           });
+        }
+        if (appItem.applicantUid === activeUser.uid && appItem.status === 'accepted') {
+          const acceptedKey = `gig-accepted-${appItem.id}-${appItem.acceptedAt || '1'}`;
+          if (!hasSeenAcceptedNotification(activeUser.uid, acceptedKey)) {
+            markAcceptedNotificationSeen(activeUser.uid, acceptedKey);
+            const ownerPhoto = appItem.ownerAvatar || verificationsListRef.current.find(v => v.uid === appItem.ownerUid)?.selfieUrl || '';
+            triggerBellNotification(
+              {
+                id: `gigapp-accepted-${appItem.id}-${Date.now()}`,
+                type: 'gig_app',
+                title: 'Your GiG Application Was Accepted!',
+                subtitle: `${appItem.gigTitle} • Accepted by ${appItem.ownerName}`,
+                avatar: ownerPhoto,
+                createdAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+              },
+              { systemAlert: true }
+            );
+            showToast(`Accepted for GiG: ${appItem.gigTitle}!`);
+          }
         }
         if (
           appItem.status === 'cancelled' &&
@@ -1298,7 +1929,7 @@ export default function App() {
       });
       setGigApplications(items);
     } catch (err) {
-      console.error('Gig applications sync error:', err);
+      console.warn('Gig applications sync notice:', err);
     }
   };
 
@@ -1323,6 +1954,25 @@ export default function App() {
             avatar: buyerPhoto,
             createdAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
           });
+        }
+        if (order.buyerUid === activeUser.uid && order.status === 'accepted') {
+          const acceptedKey = `market-accepted-${order.id}-${order.acceptedAt || '1'}`;
+          if (!hasSeenAcceptedNotification(activeUser.uid, acceptedKey)) {
+            markAcceptedNotificationSeen(activeUser.uid, acceptedKey);
+            const sellerPhoto = order.sellerAvatar || verificationsListRef.current.find(v => v.uid === order.sellerUid)?.selfieUrl || '';
+            triggerBellNotification(
+              {
+                id: `marketorder-accepted-${order.id}-${Date.now()}`,
+                type: 'market_order',
+                title: `${order.sellerName} Accepted Your ${order.intent === 'buy' ? 'Buy' : 'Viewing'} Request!`,
+                subtitle: `${order.itemTitle} • ${formatPriceRef.current(order.itemPrice)}`,
+                avatar: sellerPhoto,
+                createdAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+              },
+              { systemAlert: true }
+            );
+            showToast(`${order.sellerName} accepted your ${order.intent === 'buy' ? 'buy' : 'viewing'} meetup!`);
+          }
         }
         if (
           order.status === 'cancelled' &&
@@ -1349,78 +1999,169 @@ export default function App() {
       });
       setMarketplaceOrders(items);
     } catch (err) {
-      console.error('Marketplace orders sync error:', err);
+      console.warn('Marketplace orders sync notice:', err);
     }
   };
 
-  // Real-time WebSocket subscription backed by SQLite server
+  // Real-time WebSocket subscription backed by SQLite server + safe fallback
   useEffect(() => {
     syncPublicData();
 
     let ws: WebSocket | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let pollInterval: ReturnType<typeof setInterval> | null = null;
     let disposed = false;
+    let reconnectDelay = 3000;
 
     const connectWs = () => {
       if (disposed) return;
-      const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      ws = new WebSocket(`${wsProtocol}//${window.location.host}/ws`);
-      ws.onmessage = (event) => {
-        try {
-          const msg = JSON.parse(event.data);
-          if (msg?.type === 'sync') {
-            if (msg.collection === 'seekers' || msg.collection === 'referrals' || msg.collection === 'gigs' || msg.collection === 'marketplace') {
-              syncPublicData();
-            } else if (msg.collection === 'verifications') {
-              syncVerifications();
-            } else if (msg.collection === 'hire_requests') {
-              syncHireRequests();
-            } else if (msg.collection === 'gig_applications') {
-              syncGigApplications();
-            } else if (msg.collection === 'marketplace_orders') {
-              syncMarketplaceOrders();
-            }
-          }
-        } catch {
-          // Ignore malformed WS frame
-        }
-      };
-      ws.onclose = () => {
-        if (!disposed) {
-          reconnectTimer = setTimeout(() => {
-            syncPublicData();
+      try {
+        const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+        ws = new WebSocket(`${wsProtocol}//${window.location.host}/ws`);
+        ws.onerror = () => {
+          // Gracefully handled; triggers onclose
+        };
+        ws.onopen = () => {
+          reconnectDelay = 3000;
+          syncPublicData();
+          if (auth.currentUser) {
             syncVerifications();
             syncHireRequests();
             syncGigApplications();
             syncMarketplaceOrders();
-            connectWs();
-          }, 2500);
+          }
+        };
+        ws.onmessage = (event) => {
+          try {
+            const msg = JSON.parse(event.data);
+            if (msg?.type === 'sync') {
+              if (msg.collection === 'seekers' || msg.collection === 'referrals' || msg.collection === 'gigs' || msg.collection === 'marketplace') {
+                syncPublicData();
+              } else if (msg.collection === 'verifications') {
+                syncVerifications();
+              } else if (msg.collection === 'hire_requests') {
+                syncHireRequests();
+              } else if (msg.collection === 'gig_applications') {
+                syncGigApplications();
+              } else if (msg.collection === 'marketplace_orders') {
+                syncMarketplaceOrders();
+              }
+            }
+          } catch {
+            // Ignore malformed WS frame
+          }
+        };
+        ws.onclose = () => {
+          if (!disposed) {
+            reconnectTimer = setTimeout(() => {
+              reconnectDelay = Math.min(reconnectDelay * 1.5, 30000);
+              connectWs();
+            }, reconnectDelay);
+          }
+        };
+      } catch {
+        if (!disposed) {
+          reconnectTimer = setTimeout(connectWs, 5000);
         }
-      };
+      }
     };
 
     connectWs();
+
+    // Gentle 30s background sync ensuring map and user acceptance state stays fresh
+    pollInterval = setInterval(() => {
+      syncPublicData();
+      if (auth.currentUser) {
+        syncVerifications();
+        syncHireRequests();
+        syncGigApplications();
+        syncMarketplaceOrders();
+      }
+    }, 30000);
+
+    const handleReconnectOrVisibilitySync = () => {
+      if (document.visibilityState === 'visible' && navigator.onLine !== false) {
+        syncPublicData();
+        if (auth.currentUser) {
+          syncVerifications();
+          syncHireRequests();
+          syncGigApplications();
+          syncMarketplaceOrders();
+        }
+      }
+    };
+    const handleOnlineSync = () => {
+      syncPublicData();
+      if (auth.currentUser) {
+        syncVerifications();
+        syncHireRequests();
+        syncGigApplications();
+        syncMarketplaceOrders();
+      }
+    };
+    window.addEventListener('online', handleOnlineSync);
+    document.addEventListener('visibilitychange', handleReconnectOrVisibilitySync);
+
     return () => {
       disposed = true;
       if (reconnectTimer) clearTimeout(reconnectTimer);
-      if (ws) ws.close();
+      if (pollInterval) clearInterval(pollInterval);
+      window.removeEventListener('online', handleOnlineSync);
+      document.removeEventListener('visibilitychange', handleReconnectOrVisibilitySync);
+      if (ws) {
+        try {
+          ws.close();
+        } catch {
+          // Ignore close error on unmount
+        }
+      }
     };
   }, []);
 
-  // Re-sync protected user data whenever Firebase Auth user changes
+  // Re-sync protected user data & load persisted offline notifications whenever Firebase Auth user changes
   useEffect(() => {
+    const key = `mapsphere_notif_feed_${firebaseUser?.uid || 'guest'}`;
+    try {
+      const saved = localStorage.getItem(key);
+      setNotificationsFeed(saved ? JSON.parse(saved) : []);
+    } catch {
+      setNotificationsFeed([]);
+    }
+
     if (firebaseUser) {
       syncVerifications();
       syncHireRequests();
       syncGigApplications();
       syncMarketplaceOrders();
+      void loadNotificationPreferencesAndInbox();
+      if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted' && offlineAlertsEnabled) {
+        void syncPushSubscriptionWithServer(false);
+      } else if (
+        typeof window !== 'undefined' &&
+        'Notification' in window &&
+        Notification.permission === 'default' &&
+        !localStorage.getItem(`timegig_push_consent_dismissed_${firebaseUser.uid}`)
+      ) {
+        setShowNotifConsentModal(true);
+      }
     } else {
       setVerificationsList([]);
       setHireRequests([]);
       setGigApplications([]);
       setMarketplaceOrders([]);
+      setPushSubscribed(false);
+      setNotificationPrefs(DEFAULT_NOTIFICATION_PREFERENCES);
     }
   }, [firebaseUser]);
+
+  useEffect(() => {
+    const key = `mapsphere_notif_feed_${firebaseUser?.uid || 'guest'}`;
+    try {
+      localStorage.setItem(key, JSON.stringify(notificationsFeed.slice(0, 40)));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [notificationsFeed, firebaseUser]);
 
   // Check if current user is timegig2026@gmail.com or already verified
   const userVerification = verificationsList.find(v => v.uid === firebaseUser?.uid);
@@ -1507,6 +2248,9 @@ export default function App() {
 
   // Map location & navigation route state
   const [userCoords, setUserCoords] = useState<{ lat: number; lng: number }>({ lat: 40.7128, lng: -74.0060 });
+  useEffect(() => {
+    userCoordsRef.current = userCoords;
+  }, [userCoords]);
   const seekerMarkersLayerRef = useRef<L.LayerGroup | null>(null);
   const gigMarkersLayerRef = useRef<L.LayerGroup | null>(null);
   const gigMarkersMapRef = useRef<Map<string, L.Marker>>(new Map());
@@ -2001,11 +2745,6 @@ export default function App() {
   const [applyGigMessage, setApplyGigMessage] = useState('');
   const [applyGigExperience, setApplyGigExperience] = useState('');
   const [isSubmittingGigApply, setIsSubmittingGigApply] = useState(false);
-
-  // Create Referral state
-  const [showCreateRefForm, setShowCreateRefForm] = useState(false);
-  const [newRefTitle, setNewRefTitle] = useState('');
-  const [newRefReward, setNewRefReward] = useState('');
 
   // Initialize Leaflet map
   useEffect(() => {
@@ -2573,7 +3312,7 @@ export default function App() {
         setSuggestions(data);
         setShowDropdown(true);
       } catch (err) {
-        console.error('Search suggestion error:', err);
+        console.warn('Search suggestion notice:', err);
       } finally {
         setIsSearching(false);
       }
@@ -2999,6 +3738,16 @@ export default function App() {
       {/* Side Bubble Controls */}
       <div className="absolute bottom-28 right-6 z-20 flex flex-col gap-2.5">
         
+        {/* Offline Connectivity Indicator */}
+        {!isOnline && (
+          <div
+            className="w-11 h-11 bg-amber-500 text-white rounded-full shadow-xl border-2 border-white flex items-center justify-center"
+            title="Offline Mode - Saved notifications remain available"
+          >
+            <WifiOff className="w-4 h-4" />
+          </div>
+        )}
+
         {/* Notification Bell Bubble Button */}
         {(() => {
           const unreadCount = notificationsFeed.filter(n => !n.read).length;
@@ -3007,6 +3756,10 @@ export default function App() {
               onClick={() => {
                 playClickSound();
                 setNotificationsFeed(prev => prev.map(n => ({ ...n, read: true })));
+                if (firebaseUser) {
+                  void apiRequest('/api/notifications/read-all', { method: 'POST' }).catch(() => undefined);
+                }
+                setNotifViewMode('feed');
                 setActiveMenuModal('Notifications');
               }}
               className={`w-11 h-11 bg-white/95 backdrop-blur-md hover:bg-white rounded-full shadow-xl border border-slate-200/80 flex items-center justify-center transition-all transform hover:scale-105 active:scale-95 relative ${
@@ -3097,7 +3850,6 @@ export default function App() {
                   setShowCreateGigForm(false);
                   setSelectedGigToApply(null);
                   setGigFormError('');
-                  setShowCreateRefForm(false);
                 }
               }}
               className="flex-1 flex flex-col items-center justify-center h-full py-0.5 group transition-transform active:scale-95 focus:outline-none"
@@ -3941,13 +4693,28 @@ export default function App() {
                     </div>
                   )}
 
-                  <button
-                    onClick={handleSignOut}
-                    className="w-full py-2.5 bg-rose-50 hover:bg-rose-100 text-rose-600 rounded-xl text-xs font-semibold flex items-center justify-center gap-2 transition-colors"
-                  >
-                    <LogOut className="w-4 h-4" />
-                    Sign Out
-                  </button>
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <button
+                      type="button"
+                      onClick={handleGoogleSignIn}
+                      className="flex-1 py-2.5 bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 rounded-xl text-xs font-semibold flex items-center justify-center gap-2 transition-colors shadow-sm"
+                    >
+                      <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24">
+                        <path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"/>
+                        <path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"/>
+                        <path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.06H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.94l2.85-2.22.81-.63z"/>
+                        <path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.06l3.66 2.84c.87-2.6 3.3-4.52 6.16-4.52z"/>
+                      </svg>
+                      <span>Switch Google Account</span>
+                    </button>
+                    <button
+                      onClick={handleSignOut}
+                      className="flex-1 py-2.5 bg-rose-50 hover:bg-rose-100 text-rose-600 rounded-xl text-xs font-semibold flex items-center justify-center gap-2 transition-colors"
+                    >
+                      <LogOut className="w-4 h-4" />
+                      Sign Out
+                    </button>
+                  </div>
                 </div>
               ) : (
                 <div className="space-y-4">
@@ -4028,84 +4795,6 @@ export default function App() {
                       <span>{authMode === 'signin' ? 'Sign In' : 'Create Account'}</span>
                     </button>
                   </form>
-
-                  <div className="pt-3 border-t border-slate-100 space-y-3">
-                    <h5 className="font-bold text-xs text-slate-400 uppercase tracking-wider">App Settings</h5>
-                    <div className="flex items-center justify-between p-3 bg-slate-50 rounded-2xl">
-                      <div className="flex items-center gap-2.5">
-                        {notificationSoundEnabled ? <Bell className="w-5 h-5 text-rose-500" /> : <Bell className="w-5 h-5 text-slate-400" />}
-                        <div>
-                          <h4 className="font-semibold text-xs text-slate-900">Notification Bell Sound</h4>
-                          <p className="text-[10px] text-slate-500">Chime on new gigs, items &amp; seekers</p>
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          playClickSound();
-                          setNotificationSoundEnabled(!notificationSoundEnabled);
-                        }}
-                        className={`w-12 h-6 flex items-center rounded-full p-1 transition-colors ${
-                          notificationSoundEnabled ? 'bg-rose-500 justify-end' : 'bg-slate-300 justify-start'
-                        }`}
-                      >
-                        <div className="w-4 h-4 rounded-full bg-white shadow-md" />
-                      </button>
-                    </div>
-                    <div className="flex items-center justify-between p-3 bg-slate-50 rounded-2xl">
-                      <div className="flex items-center gap-2.5">
-                        {soundEnabled ? <Volume2 className="w-5 h-5 text-blue-600" /> : <VolumeX className="w-5 h-5 text-slate-400" />}
-                        <div>
-                          <h4 className="font-semibold text-xs text-slate-900">Sound Effects</h4>
-                          <p className="text-[10px] text-slate-500">Play click sound on icon actions</p>
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          playClickSound();
-                          setSoundEnabled(!soundEnabled);
-                        }}
-                        className={`w-12 h-6 flex items-center rounded-full p-1 transition-colors ${
-                          soundEnabled ? 'bg-blue-600 justify-end' : 'bg-slate-300 justify-start'
-                        }`}
-                      >
-                        <div className="w-4 h-4 rounded-full bg-white shadow-md" />
-                      </button>
-                    </div>
-                    <div className="p-3 bg-slate-50 rounded-2xl space-y-2">
-                      <div className="flex items-center gap-2.5">
-                        <Coins className="w-5 h-5 text-emerald-600 shrink-0" />
-                        <div>
-                          <h4 className="font-semibold text-xs text-slate-900">Country Currency</h4>
-                          <p className="text-[10px] text-slate-500">
-                            {activeCurrency.countryName} • {activeCurrency.code} ({activeCurrency.symbol})
-                          </p>
-                        </div>
-                      </div>
-                      <select
-                        value={manualCountryCode}
-                        onChange={(e) => {
-                          playClickSound();
-                          setManualCountryCode(e.target.value);
-                        }}
-                        aria-label="Select country currency"
-                        className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs text-slate-800 font-medium focus:outline-none focus:ring-2 focus:ring-emerald-500"
-                      >
-                        <option value="AUTO">
-                          Auto-Detect ({getCurrencyInfoForCountry(detectedCountryCode).countryName} • {getCurrencyInfoForCountry(detectedCountryCode).code})
-                        </option>
-                        {Object.entries(COUNTRY_NAMES).map(([cc, name]) => {
-                          const info = getCurrencyInfoForCountry(cc);
-                          return (
-                            <option key={cc} value={cc}>
-                              {name} ({info.code} {info.symbol})
-                            </option>
-                          );
-                        })}
-                      </select>
-                    </div>
-                  </div>
                 </div>
               )}
             </div>
@@ -4140,7 +4829,6 @@ export default function App() {
                   setShowCreateGigForm(false);
                   setSelectedGigToApply(null);
                   setGigFormError('');
-                  setShowCreateRefForm(false);
                 }}
                 className="p-1.5 rounded-full hover:bg-slate-100 text-slate-400 hover:text-slate-600 transition-colors"
               >
@@ -4575,6 +5263,9 @@ export default function App() {
                               setHiredSeeker(null);
                               setHireJobNotes('');
                               setActiveMenuModal(null);
+                              if (notifPermission === 'default' && offlineAlertsEnabled) {
+                                openPushConsentPrompt();
+                              }
                               await syncHireRequests();
                             } catch (err: any) {
                               showToast(err?.message || 'Error sending hire request.');
@@ -4714,32 +5405,15 @@ export default function App() {
                     </div>
                   ) : (
                     <div className="space-y-3">
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="relative flex-1">
-                          <Search className="absolute left-3 top-2.5 w-4 h-4 text-slate-400" />
-                          <input
-                            type="text"
-                            value={referralSearch}
-                            onChange={(e) => setReferralSearch(e.target.value)}
-                            placeholder="Search referrals..."
-                            className="w-full pl-9 pr-4 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500"
-                          />
-                        </div>
-                        <button
-                          onClick={() => {
-                            if (!firebaseUser) {
-                              showToast('Please sign in via Profile to add referrals.');
-                              setActiveMenuModal('Profile');
-                              return;
-                            }
-                            playClickSound();
-                            setShowCreateRefForm(true);
-                          }}
-                          className="px-3 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-semibold shrink-0 flex items-center gap-1 shadow-md shadow-emerald-600/20"
-                        >
-                          <PlusCircle className="w-3.5 h-3.5" />
-                          Add Referral
-                        </button>
+                      <div className="relative">
+                        <Search className="absolute left-3 top-2.5 w-4 h-4 text-slate-400" />
+                        <input
+                          type="text"
+                          value={referralSearch}
+                          onChange={(e) => setReferralSearch(e.target.value)}
+                          placeholder="Search referrals..."
+                          className="w-full pl-9 pr-4 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                        />
                       </div>
 
                       <div className="space-y-2 pt-1">
@@ -4757,73 +5431,11 @@ export default function App() {
                           </div>
                         ))}
                         {filteredReferrals.length === 0 && (
-                          <p className="text-center py-6 text-xs text-slate-400">No referrals available. Add your first referral program!</p>
+                          <p className="text-center py-6 text-xs text-slate-400">No referrals available yet.</p>
                         )}
                       </div>
                     </div>
                   )}
-                </div>
-              )}
-
-              {/* CREATE REFERRAL FORM */}
-              {activeMenuModal === 'Referrals' && showCreateRefForm && (
-                <div className="space-y-4 py-2">
-                  <h4 className="font-bold text-xs text-slate-900 uppercase tracking-wider">Create Referral Program</h4>
-                  <div className="space-y-3">
-                    <div>
-                      <label className="block text-[11px] font-medium text-slate-600 mb-1">Program Title</label>
-                      <input
-                        type="text"
-                        value={newRefTitle}
-                        onChange={(e) => setNewRefTitle(e.target.value)}
-                        placeholder="e.g., Invite Friends & Earn"
-                        className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[11px] font-medium text-slate-600 mb-1">Reward Amount ({activeCurrency.code} {activeCurrency.symbol})</label>
-                      <input
-                        type="number"
-                        value={newRefReward}
-                        onChange={(e) => setNewRefReward(e.target.value)}
-                        placeholder="e.g., 50"
-                        className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500"
-                      />
-                    </div>
-                  </div>
-                  <div className="flex gap-2 pt-2">
-                    <button
-                      onClick={() => setShowCreateRefForm(false)}
-                      className="flex-1 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-semibold"
-                    >
-                      Back
-                    </button>
-                    <button
-                      onClick={async () => {
-                        if (!newRefTitle || !newRefReward) return;
-                        playClickSound();
-                        try {
-                          await apiRequest('/api/referrals', {
-                            method: 'POST',
-                            body: JSON.stringify({
-                              title: newRefTitle,
-                              reward: Number(newRefReward) || 25,
-                              code: `REF-${Math.random().toString(36).substring(2, 8).toUpperCase()}`
-                            })
-                          });
-                          setShowCreateRefForm(false);
-                          setNewRefTitle('');
-                          setNewRefReward('');
-                          await syncPublicData();
-                        } catch (err: any) {
-                          showToast(err?.message || 'Error saving referral.');
-                        }
-                      }}
-                      className="flex-1 py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-semibold shadow-lg shadow-emerald-600/20"
-                    >
-                      Save Referral
-                    </button>
-                  </div>
                 </div>
               )}
 
@@ -5327,6 +5939,9 @@ export default function App() {
                             setApplyGigMessage('');
                             setApplyGigExperience('');
                             setActiveMenuModal(null);
+                            if (notifPermission === 'default' && offlineAlertsEnabled) {
+                              openPushConsentPrompt();
+                            }
                             await syncGigApplications();
                           } catch (err: any) {
                             showToast(err?.message || 'Error submitting gig application.');
@@ -5348,40 +5963,205 @@ export default function App() {
               {/* NOTIFICATIONS */}
               {activeMenuModal === 'Notifications' && (
                 <div className="space-y-3">
-                  <div className="flex items-center justify-between bg-slate-50 rounded-2xl px-3 py-2">
-                    <span className="text-[11px] font-medium text-slate-600">
-                      Bell sound: <strong className={notificationSoundEnabled ? 'text-emerald-600' : 'text-slate-500'}>{notificationSoundEnabled ? 'On' : 'Muted'}</strong>
-                    </span>
-                    <div className="flex items-center gap-2">
-                      <button
-                        onClick={() => {
-                          playClickSound();
-                          setNotificationSoundEnabled(!notificationSoundEnabled);
-                        }}
-                        className="text-[11px] font-semibold text-blue-600 hover:underline"
-                      >
-                        {notificationSoundEnabled ? 'Mute in Settings' : 'Turn On'}
-                      </button>
-                      {notificationsFeed.length > 0 && (
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between bg-slate-50 rounded-2xl px-3 py-2">
+                      <div className="flex items-center gap-1.5">
                         <button
+                          type="button"
                           onClick={() => {
                             playClickSound();
-                            setNotificationsFeed([]);
+                            setNotifViewMode('feed');
                           }}
-                          className="text-[11px] font-semibold text-slate-400 hover:text-slate-600"
+                          className={`px-2.5 py-1 rounded-xl text-[11px] font-bold transition-colors ${
+                            notifViewMode === 'feed' ? 'bg-slate-900 text-white' : 'text-slate-600 hover:bg-slate-200/70'
+                          }`}
                         >
-                          Clear
+                          Alerts ({notificationsFeed.length})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            playClickSound();
+                            setNotifViewMode('preferences');
+                          }}
+                          className={`px-2.5 py-1 rounded-xl text-[11px] font-bold flex items-center gap-1 transition-colors ${
+                            notifViewMode === 'preferences' ? 'bg-emerald-600 text-white' : 'text-slate-600 hover:bg-slate-200/70'
+                          }`}
+                        >
+                          <SlidersHorizontal className="w-3 h-3" />
+                          <span>Preferences</span>
+                        </button>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        {notificationsFeed.length > 0 && notifViewMode === 'feed' && (
+                          <button
+                            onClick={() => {
+                              playClickSound();
+                              setNotificationsFeed([]);
+                            }}
+                            className="text-[11px] font-semibold text-slate-400 hover:text-slate-600"
+                          >
+                            Clear
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-2 bg-emerald-50/70 border border-emerald-200/80 rounded-2xl px-3 py-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <Shield className="w-4 h-4 text-emerald-600 shrink-0" />
+                        <span className="text-[11px] text-emerald-900 font-medium truncate">
+                          Offline Web Push:{' '}
+                          <strong className={offlineAlertsEnabled && notifPermission === 'granted' && pushSubscribed ? 'text-emerald-700' : 'text-amber-700'}>
+                            {notifPermission === 'granted' && offlineAlertsEnabled && pushSubscribed
+                              ? 'Active (Background & Closed)'
+                              : notifPermission === 'granted' && offlineAlertsEnabled
+                                ? 'Browser Granted'
+                                : notifPermission === 'denied'
+                                  ? 'Blocked in Browser'
+                                  : 'Not Enabled Yet'}
+                          </strong>
+                        </span>
+                      </div>
+                      {notifPermission !== 'granted' && notifPermission !== 'unsupported' && notifPermission !== 'denied' && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            playClickSound();
+                            setShowNotifConsentModal(true);
+                          }}
+                          className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-[10px] font-bold shrink-0 shadow-sm"
+                        >
+                          Enable Push
+                        </button>
+                      )}
+                      {notifPermission === 'granted' && !pushSubscribed && firebaseUser && (
+                        <button
+                          type="button"
+                          disabled={isUpdatingPush}
+                          onClick={() => {
+                            playClickSound();
+                            void syncPushSubscriptionWithServer(true);
+                          }}
+                          className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-[10px] font-bold shrink-0 shadow-sm"
+                        >
+                          {isUpdatingPush ? 'Syncing...' : 'Sync Device'}
                         </button>
                       )}
                     </div>
+
+                    {!isAppInstalled && (deferredInstallPrompt || isIOSDevice) && (
+                      <div className="flex items-center justify-between gap-2 bg-blue-50 border border-blue-200/80 rounded-2xl px-3 py-2">
+                        <span className="text-[11px] text-blue-900 font-medium">
+                          Install TimeGiG app for reliable Android &amp; mobile push alerts
+                        </span>
+                        <button
+                          type="button"
+                          onClick={triggerPWAInstall}
+                          className="px-2.5 py-1 bg-blue-600 hover:bg-blue-500 text-white rounded-xl text-[10px] font-bold shrink-0 flex items-center gap-1"
+                        >
+                          <Download className="w-3 h-3" />
+                          <span>Install</span>
+                        </button>
+                      </div>
+                    )}
                   </div>
 
-                  {notificationsFeed.length === 0 ? (
+                  {notifViewMode === 'preferences' ? (
+                    <div className="space-y-2.5 pt-1">
+                      {!firebaseUser ? (
+                        <div className="p-4 bg-slate-50 rounded-2xl text-center text-xs text-slate-600">
+                          Sign in to customize and save your account push notification categories.
+                        </div>
+                      ) : (
+                        <>
+                          {(
+                            [
+                              ['new_gigs', 'New Matching Gigs', 'Nearby gigs or gigs matching your interests'],
+                              ['hiring_requests', 'Hiring Requests', 'Direct hire offers sent to your Seeker profile'],
+                              ['application_updates', 'Approvals & Rejections', 'When your applications or meetups are accepted or declined'],
+                              ['seeker_applications', 'Seeker Applications & Orders', 'New applicants for your posted gigs or marketplace items'],
+                              ['account_verification', 'Account & Verification', 'ID review updates and verification approvals'],
+                              ['subscription_payments', 'Subscription & Payments', 'Completed payouts, ratings, and push alert status'],
+                            ] as Array<[NotificationCategoryKey, string, string]>
+                          ).map(([catKey, label, desc]) => (
+                            <div key={catKey} className="flex items-center justify-between gap-3 p-2.5 bg-slate-50 rounded-2xl">
+                              <div className="min-w-0">
+                                <p className="text-xs font-semibold text-slate-900">{label}</p>
+                                <p className="text-[10px] text-slate-500">{desc}</p>
+                              </div>
+                              <button
+                                type="button"
+                                disabled={isSavingPrefs}
+                                onClick={() => {
+                                  playClickSound();
+                                  void saveNotificationPreferences({ [catKey]: !notificationPrefs[catKey] });
+                                }}
+                                className={`w-11 h-6 flex items-center rounded-full p-1 shrink-0 transition-colors ${
+                                  notificationPrefs[catKey] ? 'bg-emerald-600 justify-end' : 'bg-slate-300 justify-start'
+                                }`}
+                              >
+                                <div className="w-4 h-4 rounded-full bg-white shadow-md" />
+                              </button>
+                            </div>
+                          ))}
+
+                          <div className="p-3 bg-slate-50 rounded-2xl space-y-2">
+                            <div>
+                              <label className="block text-[11px] font-semibold text-slate-800 mb-1">
+                                Gig Interest Keywords (comma-separated)
+                              </label>
+                              <input
+                                type="text"
+                                value={notificationPrefs.interestKeywords}
+                                onChange={(e) => setNotificationPrefs((p) => ({ ...p, interestKeywords: e.target.value }))}
+                                placeholder="e.g. electrician, plumbing, delivery, moving"
+                                className="w-full px-3 py-1.5 bg-white border border-slate-200 rounded-xl text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                              />
+                            </div>
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[11px] font-semibold text-slate-700">
+                                Nearby Gig Radius: {notificationPrefs.radiusKm} km
+                              </span>
+                              <select
+                                value={notificationPrefs.radiusKm}
+                                onChange={(e) => {
+                                  const nextRadius = Number(e.target.value);
+                                  void saveNotificationPreferences({ radiusKm: nextRadius });
+                                }}
+                                className="px-2.5 py-1 bg-white border border-slate-200 rounded-xl text-xs text-slate-800"
+                              >
+                                <option value={10}>10 km</option>
+                                <option value={25}>25 km</option>
+                                <option value={50}>50 km</option>
+                                <option value={100}>100 km</option>
+                                <option value={250}>250 km</option>
+                              </select>
+                            </div>
+                            <button
+                              type="button"
+                              disabled={isSavingPrefs}
+                              onClick={() => {
+                                playClickSound();
+                                void saveNotificationPreferences({
+                                  interestKeywords: notificationPrefs.interestKeywords,
+                                  radiusKm: notificationPrefs.radiusKm,
+                                });
+                              }}
+                              className="w-full py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold"
+                            >
+                              {isSavingPrefs ? 'Saving...' : 'Save Gig Filter Preferences'}
+                            </button>
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  ) : notificationsFeed.length === 0 ? (
                     <div className="py-8 text-center space-y-3">
                       <Bell className="w-8 h-8 text-rose-500 mx-auto" />
                       <div>
                         <h4 className="font-bold text-xs text-slate-900">No New Alerts Yet</h4>
-                        <p className="text-xs text-slate-500 mt-1">You will hear a bell chime whenever new GiGs, Marketplace items, Seekers, or requests arrive.</p>
+                        <p className="text-xs text-slate-500 mt-1">You will receive background &amp; offline push alerts for matching gigs, hiring requests, approvals, applications, verification, and payments.</p>
                       </div>
                     </div>
                   ) : (
@@ -5389,31 +6169,30 @@ export default function App() {
                       {notificationsFeed.map((alertItem) => {
                         const openNotificationTarget = () => {
                           playClickSound();
-                          if (alertItem.type === 'marketplace') {
-                            setActiveMenuModal(null);
-                            setIsMarketplaceOpen(true);
-                          } else if (alertItem.type === 'gig') {
-                            setActiveMenuModal('GiGs');
-                          } else if (alertItem.type === 'seeker') {
-                            setActiveMenuModal('Seekers');
-                          } else if (alertItem.type === 'hire' || alertItem.type === 'gig_app' || alertItem.type === 'market_order') {
-                            setActiveMenuModal(null);
-                          } else {
-                            setActiveMenuModal('Seekers');
-                          }
+                          navigateFromNotificationPayload({
+                            id: alertItem.id,
+                            url: alertItem.url,
+                            type: alertItem.type,
+                            category: alertItem.category,
+                            entityId: alertItem.entityId,
+                          });
                         };
                         const badgeColor =
                           alertItem.type === 'gig' || alertItem.type === 'gig_app'
                             ? 'bg-amber-500 text-white'
                             : alertItem.type === 'marketplace' || alertItem.type === 'market_order'
                               ? 'bg-indigo-600 text-white'
-                              : 'bg-blue-600 text-white';
+                              : alertItem.type === 'verification'
+                                ? 'bg-emerald-600 text-white'
+                                : 'bg-blue-600 text-white';
                         const fallbackBg =
                           alertItem.type === 'gig' || alertItem.type === 'gig_app'
                             ? 'bg-amber-100 text-amber-600'
                             : alertItem.type === 'marketplace' || alertItem.type === 'market_order'
                               ? 'bg-indigo-100 text-indigo-600'
-                              : 'bg-blue-100 text-blue-600';
+                              : alertItem.type === 'verification'
+                                ? 'bg-emerald-100 text-emerald-600'
+                                : 'bg-blue-100 text-blue-600';
 
                         return (
                           <div
@@ -5449,6 +6228,7 @@ export default function App() {
                                   {(alertItem.type === 'gig' || alertItem.type === 'gig_app') && <Zap className="w-2.5 h-2.5" />}
                                   {(alertItem.type === 'marketplace' || alertItem.type === 'market_order') && <Store className="w-2.5 h-2.5" />}
                                   {(alertItem.type === 'seeker' || alertItem.type === 'hire') && <Users className="w-2.5 h-2.5" />}
+                                  {alertItem.type === 'verification' && <Shield className="w-2.5 h-2.5" />}
                                 </span>
                               </button>
                             ) : (
@@ -5456,6 +6236,7 @@ export default function App() {
                                 {(alertItem.type === 'gig' || alertItem.type === 'gig_app') && <Zap className="w-5 h-5" />}
                                 {(alertItem.type === 'marketplace' || alertItem.type === 'market_order') && <Store className="w-5 h-5" />}
                                 {(alertItem.type === 'seeker' || alertItem.type === 'hire') && <Users className="w-5 h-5" />}
+                                {alertItem.type === 'verification' && <Shield className="w-5 h-5" />}
                               </div>
                             )}
                             <div className="flex-1 min-w-0">
@@ -5476,7 +6257,7 @@ export default function App() {
             </div>
 
             {/* Modal Footer */}
-            {!hiredSeeker && !selectedGigToApply && !showBecomeSeekerForm && !showCreateGigForm && !showCreateRefForm && (
+            {!hiredSeeker && !selectedGigToApply && !showBecomeSeekerForm && !showCreateGigForm && (
               <div className="relative z-10 pt-2 shrink-0">
                 <button
                   onClick={() => {
@@ -6159,6 +6940,9 @@ export default function App() {
                         setOrganizeMarketNotes('');
                         setIsMarketplaceOpen(false);
                         setActiveMenuModal(null);
+                        if (notifPermission === 'default' && offlineAlertsEnabled) {
+                          openPushConsentPrompt();
+                        }
                         await syncMarketplaceOrders();
                       } catch (err: any) {
                         showToast(err?.message || 'Error sending meetup request.');
@@ -7700,7 +8484,7 @@ export default function App() {
       )}
 
       {/* APP SETTINGS MODAL */}
-      {showProfileSettingsModal && (
+      {firebaseUser && showProfileSettingsModal && (
         <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
           <div className="relative bg-white rounded-3xl shadow-2xl border border-slate-100 w-full max-w-sm p-6 space-y-4 animate-in fade-in zoom-in duration-200">
             <div className="flex items-center justify-between pb-3 border-b border-slate-100">
@@ -7741,6 +8525,79 @@ export default function App() {
                   <div className="w-4 h-4 rounded-full bg-white shadow-md" />
                 </button>
               </div>
+
+              <div className="flex items-center justify-between p-3 bg-slate-50 rounded-2xl">
+                <div className="flex items-center gap-2.5">
+                  <Shield className={`w-5 h-5 ${offlineAlertsEnabled && pushSubscribed ? 'text-emerald-600' : 'text-slate-400'}`} />
+                  <div>
+                    <h4 className="font-semibold text-xs text-slate-900">Offline Web Push Alerts</h4>
+                    <p className="text-[10px] text-slate-500">
+                      {notifPermission === 'granted' && offlineAlertsEnabled && pushSubscribed
+                        ? 'Subscribed for background & closed-app push'
+                        : 'Get real-time alerts even when TimeGiG is closed'}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  onClick={async () => {
+                    playClickSound();
+                    const next = !offlineAlertsEnabled;
+                    setOfflineAlertsEnabled(next);
+                    if (next) {
+                      if (notifPermission === 'default') {
+                        setShowNotifConsentModal(true);
+                      } else {
+                        await requestOfflineNotificationPermission(false);
+                      }
+                    } else {
+                      await unsubscribeDevicePush(true);
+                      showToast('Device push alerts paused for this browser.');
+                    }
+                  }}
+                  className={`w-12 h-6 flex items-center rounded-full p-1 transition-colors ${
+                    offlineAlertsEnabled && notifPermission === 'granted' ? 'bg-emerald-600 justify-end' : 'bg-slate-300 justify-start'
+                  }`}
+                >
+                  <div className="w-4 h-4 rounded-full bg-white shadow-md" />
+                </button>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  playClickSound();
+                  setShowProfileSettingsModal(false);
+                  setNotifViewMode('preferences');
+                  setActiveMenuModal('Notifications');
+                }}
+                className="w-full flex items-center justify-between p-3 bg-emerald-50 hover:bg-emerald-100/80 border border-emerald-200 rounded-2xl transition-colors"
+              >
+                <div className="flex items-center gap-2.5 text-left">
+                  <SlidersHorizontal className="w-5 h-5 text-emerald-600" />
+                  <div>
+                    <h4 className="font-semibold text-xs text-emerald-950">Push Notification Categories</h4>
+                    <p className="text-[10px] text-emerald-700">Choose gigs, hire offers, approvals &amp; payments</p>
+                  </div>
+                </div>
+                <ChevronRight className="w-4 h-4 text-emerald-600" />
+              </button>
+
+              {!isAppInstalled && (deferredInstallPrompt || isIOSDevice) && (
+                <button
+                  type="button"
+                  onClick={triggerPWAInstall}
+                  className="w-full flex items-center justify-between p-3 bg-blue-50 hover:bg-blue-100/80 border border-blue-200 rounded-2xl transition-colors"
+                >
+                  <div className="flex items-center gap-2.5 text-left">
+                    <Download className="w-5 h-5 text-blue-600" />
+                    <div>
+                      <h4 className="font-semibold text-xs text-blue-950">Install TimeGiG PWA</h4>
+                      <p className="text-[10px] text-blue-700">Recommended for Android Chrome push alerts</p>
+                    </div>
+                  </div>
+                  <ChevronRight className="w-4 h-4 text-blue-600" />
+                </button>
+              )}
 
               <div className="flex items-center justify-between p-3 bg-slate-50 rounded-2xl">
                 <div className="flex items-center gap-2.5">
@@ -7808,6 +8665,99 @@ export default function App() {
               className="w-full py-2.5 bg-purple-600 hover:bg-purple-500 text-white rounded-xl text-xs font-semibold shadow-md"
             >
               Done
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* EXPLICIT NOTIFICATION PERMISSION CONSENT MODAL */}
+      {firebaseUser && showNotifConsentModal && notifPermission === 'default' && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl shadow-2xl border border-slate-100 w-full max-w-sm p-6 space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div className="w-11 h-11 rounded-2xl bg-emerald-100 text-emerald-700 flex items-center justify-center shrink-0">
+                <Bell className="w-6 h-6" />
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  playClickSound();
+                  localStorage.setItem(`timegig_push_consent_dismissed_${firebaseUser.uid}`, '1');
+                  setShowNotifConsentModal(false);
+                }}
+                className="p-1.5 rounded-full hover:bg-slate-100 text-slate-400"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="space-y-1.5">
+              <h3 className="font-bold text-base text-slate-900">Stay Notified Even When TimeGiG Is Closed</h3>
+              <p className="text-xs text-slate-600 leading-relaxed">
+                Allow TimeGiG push notifications so you never miss time-sensitive activity while using another app or when your screen is locked:
+              </p>
+              <ul className="text-[11px] text-slate-700 space-y-1 pt-1 pl-1">
+                <li>• New gigs matching your skills &amp; nearby area</li>
+                <li>• Incoming hiring requests &amp; seeker applications</li>
+                <li>• Application approvals, rejections &amp; verification updates</li>
+                <li>• Completed job payment receipts</li>
+              </ul>
+              <p className="text-[10px] text-slate-400 pt-1">
+                Delivered securely only to your signed-in account. Customize categories anytime in Settings.
+              </p>
+            </div>
+            <div className="flex gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  playClickSound();
+                  localStorage.setItem(`timegig_push_consent_dismissed_${firebaseUser.uid}`, '1');
+                  setShowNotifConsentModal(false);
+                }}
+                className="flex-1 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-semibold"
+              >
+                Not Now
+              </button>
+              <button
+                type="button"
+                disabled={isUpdatingPush}
+                onClick={() => {
+                  playClickSound();
+                  localStorage.setItem(`timegig_push_consent_dismissed_${firebaseUser.uid}`, '1');
+                  void requestOfflineNotificationPermission(false);
+                }}
+                className="flex-1 py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-semibold shadow-lg shadow-emerald-600/20 flex items-center justify-center gap-1.5"
+              >
+                {isUpdatingPush ? <Loader2 className="w-4 h-4 animate-spin" /> : <Bell className="w-3.5 h-3.5" />}
+                <span>Allow Notifications</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* IOS SAFARI INSTALL GUIDE MODAL */}
+      {showIOSInstallGuide && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl shadow-2xl border border-slate-100 w-full max-w-xs p-5 space-y-3">
+            <div className="flex items-center justify-between">
+              <h3 className="font-bold text-sm text-slate-900">Install TimeGiG on iOS</h3>
+              <button
+                type="button"
+                onClick={() => setShowIOSInstallGuide(false)}
+                className="p-1 rounded-full hover:bg-slate-100 text-slate-400"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-600 leading-relaxed">
+              Tap the <strong>Share</strong> button in Safari, then choose <strong>Add to Home Screen</strong> to receive background Web Push notifications on iOS.
+            </p>
+            <button
+              type="button"
+              onClick={() => setShowIOSInstallGuide(false)}
+              className="w-full py-2 bg-slate-900 text-white rounded-xl text-xs font-semibold"
+            >
+              Got It
             </button>
           </div>
         </div>
