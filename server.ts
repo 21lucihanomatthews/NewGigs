@@ -416,7 +416,65 @@ sqlite.exec(`
   );
 
   CREATE INDEX IF NOT EXISTS idx_user_notifications_uid ON user_notifications(uid, createdAt DESC);
+
+  CREATE TABLE IF NOT EXISTS user_subscriptions (
+    uid TEXT PRIMARY KEY,
+    plan TEXT NOT NULL,
+    monthlyFeeZar REAL NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active',
+    referralCode TEXT NOT NULL DEFAULT '',
+    startedAt TEXT NOT NULL DEFAULT '',
+    expiresAt TEXT NOT NULL DEFAULT '',
+    updatedAt TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS user_profiles (
+    uid TEXT PRIMARY KEY,
+    firstName TEXT NOT NULL DEFAULT '',
+    surname TEXT NOT NULL DEFAULT '',
+    contactInfo TEXT NOT NULL DEFAULT '',
+    email TEXT NOT NULL DEFAULT '',
+    updatedAt TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS tenant_referrals (
+    referredUid TEXT PRIMARY KEY,
+    referrerUid TEXT NOT NULL,
+    referralCode TEXT NOT NULL,
+    referredEmail TEXT NOT NULL DEFAULT '',
+    referredName TEXT NOT NULL DEFAULT '',
+    referredPlan TEXT NOT NULL DEFAULT '',
+    createdAt TEXT NOT NULL,
+    updatedAt TEXT NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_tenant_referrals_referrer ON tenant_referrals(referrerUid, createdAt DESC);
+
+  CREATE TABLE IF NOT EXISTS tenant_earnings (
+    id TEXT PRIMARY KEY,
+    tenantUid TEXT NOT NULL,
+    fromUid TEXT NOT NULL,
+    fromEmail TEXT NOT NULL DEFAULT '',
+    sourcePlan TEXT NOT NULL,
+    amountZar REAL NOT NULL,
+    dedupeKey TEXT NOT NULL UNIQUE,
+    createdAt TEXT NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_tenant_earnings_tenant ON tenant_earnings(tenantUid, createdAt DESC);
 `);
+
+const subCols = (sqlite.prepare('PRAGMA table_info(user_subscriptions)').all() as Array<{ name: string }>).map((c) => c.name);
+const requiredSubColumns: Array<[string, string]> = [
+  ['referralCode', "TEXT NOT NULL DEFAULT ''"],
+  ['startedAt', "TEXT NOT NULL DEFAULT ''"],
+  ['expiresAt', "TEXT NOT NULL DEFAULT ''"],
+];
+for (const [colName, colDef] of requiredSubColumns) {
+  if (!subCols.includes(colName)) {
+    sqlite.exec(`ALTER TABLE user_subscriptions ADD COLUMN ${colName} ${colDef};`);
+  }
+}
 
 // Ensure existing SQLite gigs tables upgrade cleanly with new columns
 const gigCols = (sqlite.prepare('PRAGMA table_info(gigs)').all() as Array<{ name: string }>).map((c) => c.name);
@@ -1130,6 +1188,371 @@ async function startServer() {
     const authUser = req.authUser!;
     sqlite.prepare('UPDATE user_notifications SET isRead = 1 WHERE uid = ?').run(authUser.uid);
     res.json({ ok: true });
+  });
+
+  // --- User & Tenant Subscriptions + Tenant Dash Network ---
+  const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
+
+  function makeTenantReferralCode(uid: string): string {
+    return `TG-${crypto.createHash('sha256').update(uid).digest('hex').slice(0, 8).toUpperCase()}`;
+  }
+
+  function hydrateSubscriptionRow(uid: string, row: Record<string, unknown> | undefined) {
+    if (!row) return null;
+    const plan = String(row.plan || 'user');
+    const updatedAt = String(row.updatedAt || new Date().toISOString());
+    let startedAt = String(row.startedAt || '');
+    let expiresAt = String(row.expiresAt || '');
+    let referralCode = String(row.referralCode || '');
+    let dirty = false;
+
+    if (!startedAt) {
+      startedAt = updatedAt;
+      dirty = true;
+    }
+    if (!expiresAt) {
+      const baseMs = Date.parse(startedAt) || Date.now();
+      expiresAt = new Date(baseMs + THIRTY_DAYS_MS).toISOString();
+      dirty = true;
+    }
+    if (plan === 'tenant' && !referralCode) {
+      referralCode = makeTenantReferralCode(uid);
+      dirty = true;
+    }
+    if (dirty) {
+      sqlite
+        .prepare('UPDATE user_subscriptions SET referralCode = ?, startedAt = ?, expiresAt = ? WHERE uid = ?')
+        .run(referralCode, startedAt, expiresAt, uid);
+    }
+
+    return {
+      uid: String(row.uid || uid),
+      plan,
+      monthlyFeeZar: Number(row.monthlyFeeZar || (plan === 'tenant' ? 299.99 : 29.99)),
+      status: String(row.status || 'active'),
+      referralCode,
+      startedAt,
+      expiresAt,
+      updatedAt,
+    };
+  }
+
+  function getOrBuildUserProfile(authUser: AuthUser) {
+    const existing = sqlite
+      .prepare('SELECT uid, firstName, surname, contactInfo, email, updatedAt FROM user_profiles WHERE uid = ? LIMIT 1')
+      .get(authUser.uid) as Record<string, unknown> | undefined;
+    if (existing) {
+      return {
+        uid: String(existing.uid),
+        firstName: String(existing.firstName || ''),
+        surname: String(existing.surname || ''),
+        contactInfo: String(existing.contactInfo || ''),
+        email: String(existing.email || authUser.email || ''),
+        updatedAt: String(existing.updatedAt || ''),
+      };
+    }
+
+    const parts = (authUser.name || '').trim().split(/\s+/).filter(Boolean);
+    const defaultFirst = parts[0] || authUser.email.split('@')[0] || '';
+    const defaultSurname = parts.length > 1 ? parts.slice(1).join(' ') : '';
+    const seekerRow = sqlite
+      .prepare('SELECT contact FROM seekers WHERE uid = ? ORDER BY createdAt DESC LIMIT 1')
+      .get(authUser.uid) as { contact?: string } | undefined;
+
+    return {
+      uid: authUser.uid,
+      firstName: defaultFirst,
+      surname: defaultSurname,
+      contactInfo: String(seekerRow?.contact || ''),
+      email: authUser.email || '',
+      updatedAt: '',
+    };
+  }
+
+  function attachTenantReferral(referredUser: AuthUser, rawCode: string) {
+    const code = clampString(rawCode, 40).toUpperCase();
+    if (!code) return null;
+    const referrerSub = sqlite
+      .prepare("SELECT uid, referralCode, plan FROM user_subscriptions WHERE UPPER(referralCode) = ? AND plan = 'tenant' LIMIT 1")
+      .get(code) as { uid?: string; referralCode?: string; plan?: string } | undefined;
+    if (!referrerSub?.uid || referrerSub.uid === referredUser.uid) {
+      return null;
+    }
+
+    const existingLink = sqlite
+      .prepare('SELECT referredUid, referrerUid, referralCode FROM tenant_referrals WHERE referredUid = ? LIMIT 1')
+      .get(referredUser.uid) as { referredUid?: string; referrerUid?: string; referralCode?: string } | undefined;
+    if (existingLink) {
+      return existingLink;
+    }
+
+    const nowIso = new Date().toISOString();
+    const mySub = sqlite
+      .prepare('SELECT plan FROM user_subscriptions WHERE uid = ? LIMIT 1')
+      .get(referredUser.uid) as { plan?: string } | undefined;
+
+    sqlite
+      .prepare(
+        `INSERT INTO tenant_referrals (referredUid, referrerUid, referralCode, referredEmail, referredName, referredPlan, createdAt, updatedAt)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        referredUser.uid,
+        referrerSub.uid,
+        String(referrerSub.referralCode || code),
+        referredUser.email || '',
+        referredUser.name || referredUser.email.split('@')[0] || '',
+        String(mySub?.plan || ''),
+        nowIso,
+        nowIso
+      );
+
+    return {
+      referredUid: referredUser.uid,
+      referrerUid: referrerSub.uid,
+      referralCode: String(referrerSub.referralCode || code),
+    };
+  }
+
+  app.get('/api/subscriptions/me', requireAuth, (req: AuthenticatedRequest, res) => {
+    const authUser = req.authUser!;
+    const row = sqlite
+      .prepare('SELECT uid, plan, monthlyFeeZar, status, referralCode, startedAt, expiresAt, updatedAt FROM user_subscriptions WHERE uid = ? LIMIT 1')
+      .get(authUser.uid) as Record<string, unknown> | undefined;
+    res.json({ subscription: hydrateSubscriptionRow(authUser.uid, row) });
+  });
+
+  app.post('/api/subscriptions/select', requireAuth, (req: AuthenticatedRequest, res) => {
+    const authUser = req.authUser!;
+    const plan = req.body?.plan === 'tenant' ? 'tenant' : req.body?.plan === 'user' ? 'user' : '';
+    if (!plan) {
+      res.status(400).json({ error: 'Invalid subscription plan.' });
+      return;
+    }
+
+    const monthlyFeeZar = plan === 'tenant' ? 299.99 : 29.99;
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const expiresAt = new Date(nowMs + THIRTY_DAYS_MS).toISOString();
+
+    const existingSub = sqlite
+      .prepare('SELECT referralCode FROM user_subscriptions WHERE uid = ? LIMIT 1')
+      .get(authUser.uid) as { referralCode?: string } | undefined;
+    const referralCode =
+      plan === 'tenant'
+        ? existingSub?.referralCode || makeTenantReferralCode(authUser.uid)
+        : existingSub?.referralCode || '';
+
+    sqlite
+      .prepare(
+        `INSERT INTO user_subscriptions (uid, plan, monthlyFeeZar, status, referralCode, startedAt, expiresAt, updatedAt)
+         VALUES (?, ?, ?, 'active', ?, ?, ?, ?)
+         ON CONFLICT(uid) DO UPDATE SET
+           plan = excluded.plan,
+           monthlyFeeZar = excluded.monthlyFeeZar,
+           status = 'active',
+           referralCode = excluded.referralCode,
+           startedAt = excluded.startedAt,
+           expiresAt = excluded.expiresAt,
+           updatedAt = excluded.updatedAt`
+      )
+      .run(authUser.uid, plan, monthlyFeeZar, referralCode, nowIso, expiresAt, nowIso);
+
+    if (typeof req.body?.referralCode === 'string' && req.body.referralCode.trim()) {
+      attachTenantReferral(authUser, req.body.referralCode);
+    }
+
+    // Credit referring active Tenant if this subscriber was referred
+    const refLink = sqlite
+      .prepare('SELECT referrerUid FROM tenant_referrals WHERE referredUid = ? LIMIT 1')
+      .get(authUser.uid) as { referrerUid?: string } | undefined;
+
+    if (refLink?.referrerUid && refLink.referrerUid !== authUser.uid) {
+      sqlite
+        .prepare('UPDATE tenant_referrals SET referredPlan = ?, updatedAt = ? WHERE referredUid = ?')
+        .run(plan, nowIso, authUser.uid);
+
+      const referrerSub = sqlite
+        .prepare("SELECT plan, expiresAt FROM user_subscriptions WHERE uid = ? AND plan = 'tenant' LIMIT 1")
+        .get(refLink.referrerUid) as { plan?: string; expiresAt?: string } | undefined;
+
+      if (referrerSub?.plan === 'tenant') {
+        const profitShareZar = plan === 'tenant' ? 150.0 : 15.0;
+        const billingPeriod = nowIso.slice(0, 7);
+        const dedupeKey = `tenant_earn:${refLink.referrerUid}:${authUser.uid}:${plan}:${billingPeriod}`;
+        const existingEarn = sqlite
+          .prepare('SELECT id FROM tenant_earnings WHERE dedupeKey = ? LIMIT 1')
+          .get(dedupeKey);
+
+        if (!existingEarn) {
+          sqlite
+            .prepare(
+              `INSERT INTO tenant_earnings (id, tenantUid, fromUid, fromEmail, sourcePlan, amountZar, dedupeKey, createdAt)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+            )
+            .run(
+              crypto.randomUUID(),
+              refLink.referrerUid,
+              authUser.uid,
+              authUser.email || '',
+              plan,
+              profitShareZar,
+              dedupeKey,
+              nowIso
+            );
+
+          void sendPushToUser({
+            uid: refLink.referrerUid,
+            category: 'subscription_payments',
+            title: `New ${plan === 'tenant' ? 'Tenant Sub' : 'User Sub'} Profit Earned`,
+            body: `A member in your network activated ${plan === 'tenant' ? 'Tenant Sub' : 'User Sub'}. +R${profitShareZar.toFixed(2).replace('.', ',')} added to your Tenant Dash profit balance.`,
+            url: '/?open=profile',
+            actionType: 'open_profile',
+            entityId: authUser.uid,
+            dedupeKey,
+          });
+        }
+      }
+    }
+
+    const subLabel = plan === 'tenant' ? 'Tenant Sub (R299,99/month)' : 'User Sub (R29,99/month)';
+    const subBody =
+      plan === 'tenant'
+        ? 'Your Tenant Dash is active (R299,99/month). Share your Tenant referral link to build your network and earn passive monthly income.'
+        : 'Your User account is active (R29,99/month) for full app access.';
+
+    void sendPushToUser({
+      uid: authUser.uid,
+      category: 'subscription_payments',
+      title: `${subLabel} Activated`,
+      body: subBody,
+      url: '/?open=profile',
+      actionType: 'open_profile',
+      entityId: plan,
+      dedupeKey: `sub_select:${authUser.uid}:${plan}:${nowIso.slice(0, 16)}`,
+    });
+
+    res.json({
+      subscription: {
+        uid: authUser.uid,
+        plan,
+        monthlyFeeZar,
+        status: 'active',
+        referralCode,
+        startedAt: nowIso,
+        expiresAt,
+        updatedAt: nowIso,
+      },
+    });
+  });
+
+  app.get('/api/profile/me', requireAuth, (req: AuthenticatedRequest, res) => {
+    const authUser = req.authUser!;
+    res.json({ profile: getOrBuildUserProfile(authUser) });
+  });
+
+  app.patch('/api/profile/me', requireAuth, (req: AuthenticatedRequest, res) => {
+    const authUser = req.authUser!;
+    const firstName = clampString(req.body?.firstName, 80);
+    const surname = clampString(req.body?.surname, 80);
+    const contactInfo = clampString(req.body?.contactInfo, 120);
+    const nowIso = new Date().toISOString();
+
+    sqlite
+      .prepare(
+        `INSERT INTO user_profiles (uid, firstName, surname, contactInfo, email, updatedAt)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(uid) DO UPDATE SET
+           firstName = excluded.firstName,
+           surname = excluded.surname,
+           contactInfo = excluded.contactInfo,
+           email = excluded.email,
+           updatedAt = excluded.updatedAt`
+      )
+      .run(authUser.uid, firstName, surname, contactInfo, authUser.email || '', nowIso);
+
+    res.json({
+      profile: {
+        uid: authUser.uid,
+        firstName,
+        surname,
+        contactInfo,
+        email: authUser.email || '',
+        updatedAt: nowIso,
+      },
+    });
+  });
+
+  app.post('/api/tenant/attach-referral', requireAuth, (req: AuthenticatedRequest, res) => {
+    const authUser = req.authUser!;
+    const referralCode = clampString(req.body?.referralCode, 40);
+    if (!referralCode) {
+      res.status(400).json({ error: 'Referral code is required.' });
+      return;
+    }
+    const attached = attachTenantReferral(authUser, referralCode);
+    res.json({ attached: Boolean(attached), referral: attached });
+  });
+
+  app.get('/api/tenant/dashboard', requireAuth, (req: AuthenticatedRequest, res) => {
+    const authUser = req.authUser!;
+    const subRow = sqlite
+      .prepare('SELECT uid, plan, monthlyFeeZar, status, referralCode, startedAt, expiresAt, updatedAt FROM user_subscriptions WHERE uid = ? LIMIT 1')
+      .get(authUser.uid) as Record<string, unknown> | undefined;
+    const subscription = hydrateSubscriptionRow(authUser.uid, subRow);
+    const profile = getOrBuildUserProfile(authUser);
+
+    const earningTotals = sqlite
+      .prepare(
+        `SELECT
+           COALESCE(SUM(amountZar), 0) AS totalProfitZar,
+           COALESCE(SUM(CASE WHEN sourcePlan = 'tenant' THEN amountZar ELSE 0 END), 0) AS tenantSubProfitZar,
+           COALESCE(SUM(CASE WHEN sourcePlan = 'user' THEN amountZar ELSE 0 END), 0) AS userSubProfitZar
+         FROM tenant_earnings
+         WHERE tenantUid = ?`
+      )
+      .get(authUser.uid) as { totalProfitZar?: number; tenantSubProfitZar?: number; userSubProfitZar?: number } | undefined;
+
+    const networkRows = sqlite
+      .prepare(
+        `SELECT referredUid, referredName, referredEmail, referredPlan, createdAt, updatedAt
+         FROM tenant_referrals
+         WHERE referrerUid = ?
+         ORDER BY updatedAt DESC
+         LIMIT 50`
+      )
+      .all(authUser.uid) as Array<{
+        referredUid: string;
+        referredName: string;
+        referredEmail: string;
+        referredPlan: string;
+        createdAt: string;
+        updatedAt: string;
+      }>;
+
+    const activeTenants = networkRows.filter((r) => r.referredPlan === 'tenant').length;
+    const activeUsers = networkRows.filter((r) => r.referredPlan === 'user').length;
+
+    res.json({
+      profile,
+      subscription,
+      balances: {
+        totalProfitZar: Number(earningTotals?.totalProfitZar || 0),
+        tenantSubProfitZar: Number(earningTotals?.tenantSubProfitZar || 0),
+        userSubProfitZar: Number(earningTotals?.userSubProfitZar || 0),
+      },
+      network: {
+        totalMembers: networkRows.length,
+        activeTenants,
+        activeUsers,
+        members: networkRows.map((r) => ({
+          uid: r.referredUid,
+          name: r.referredName || (r.referredEmail ? r.referredEmail.split('@')[0] : 'Member'),
+          plan: r.referredPlan || 'pending',
+          joinedAt: r.createdAt,
+        })),
+      },
+    });
   });
 
   // Public bootstrap data for map markers and community directories

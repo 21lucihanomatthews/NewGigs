@@ -73,7 +73,12 @@ import {
   Settings,
   Download,
   WifiOff,
-  SlidersHorizontal
+  SlidersHorizontal,
+  Crown,
+  CreditCard,
+  Copy,
+  Share2,
+  Wallet
 } from 'lucide-react';
 
 // Initialize Firebase Authentication only (user & app data is stored in our server SQLite database)
@@ -130,6 +135,26 @@ async function apiRequest<T = any>(url: string, options: RequestInit = {}, retri
     }
   }
   throw new Error('Request failed after retries');
+}
+
+function formatZarAmount(amount: number): string {
+  const safe = Number.isFinite(amount) ? amount : 0;
+  return `R${safe.toFixed(2).replace('.', ',')}`;
+}
+
+function formatCountdownShort(expiresAtIso?: string, nowMs: number = Date.now()): string {
+  if (!expiresAtIso) return '30d 00h 00m 00s';
+  const targetMs = Date.parse(expiresAtIso);
+  if (!Number.isFinite(targetMs)) return '30d 00h 00m 00s';
+  const diff = Math.max(0, targetMs - nowMs);
+  if (diff <= 0) return 'Expired';
+  const totalSec = Math.floor(diff / 1000);
+  const days = Math.floor(totalSec / 86400);
+  const hours = Math.floor((totalSec % 86400) / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${days}d ${pad(hours)}h ${pad(mins)}m ${pad(secs)}s`;
 }
 
 interface SearchResult {
@@ -880,8 +905,8 @@ function FacebookNavIcon({ name, active }: { name: string; active: boolean }) {
         </svg>
       )}
 
-      {/* Profile: Classic User Profile Bust Icon */}
-      {name === 'Profile' && (
+      {/* Profile / Tenant dash: Classic User Profile Bust Icon */}
+      {(name === 'Profile' || name === 'Tenant dash') && (
         <svg viewBox="0 0 28 28" className="w-[26px] h-[26px]" fill="none">
           {active ? (
             <>
@@ -914,6 +939,21 @@ export default function App() {
 
   const [locationStatus, setLocationStatus] = useState<'idle' | 'locating' | 'live' | 'error'>('idle');
   const [isSatellite, setIsSatellite] = useState(true);
+  const [showStartupSplash, setShowStartupSplash] = useState<boolean>(true);
+  const [isSplashFading, setIsSplashFading] = useState<boolean>(false);
+
+  useEffect(() => {
+    const fadeTimer = window.setTimeout(() => {
+      setIsSplashFading(true);
+    }, 4600);
+    const hideTimer = window.setTimeout(() => {
+      setShowStartupSplash(false);
+    }, 5000);
+    return () => {
+      window.clearTimeout(fadeTimer);
+      window.clearTimeout(hideTimer);
+    };
+  }, []);
 
   // Sound effect state
   const [soundEnabled, setSoundEnabled] = useState<boolean>(() => {
@@ -1588,6 +1628,43 @@ export default function App() {
   const [backIdDataUrl, setBackIdDataUrl] = useState<string>('');
   const [verificationStep, setVerificationStep] = useState<number>(1);
   const [showProfileSettingsModal, setShowProfileSettingsModal] = useState(false);
+  const [showSubscriptionsModal, setShowSubscriptionsModal] = useState(false);
+  const [activeSubscription, setActiveSubscription] = useState<{
+    plan: 'tenant' | 'user';
+    monthlyFeeZar: number;
+    status: string;
+    referralCode?: string;
+    startedAt?: string;
+    expiresAt?: string;
+    updatedAt: string;
+  } | null>(null);
+  const [isUpdatingSubscription, setIsUpdatingSubscription] = useState(false);
+  const [userProfileDetails, setUserProfileDetails] = useState<{
+    firstName: string;
+    surname: string;
+    contactInfo: string;
+    email: string;
+  } | null>(null);
+  const [isEditingTenantProfile, setIsEditingTenantProfile] = useState(false);
+  const [tenantFirstName, setTenantFirstName] = useState('');
+  const [tenantSurname, setTenantSurname] = useState('');
+  const [tenantContactInfo, setTenantContactInfo] = useState('');
+  const [isSavingTenantProfile, setIsSavingTenantProfile] = useState(false);
+  const [tenantDashboardData, setTenantDashboardData] = useState<{
+    balances: {
+      totalProfitZar: number;
+      tenantSubProfitZar: number;
+      userSubProfitZar: number;
+    };
+    network: {
+      totalMembers: number;
+      activeTenants: number;
+      activeUsers: number;
+      members: Array<{ uid: string; name: string; plan: string; joinedAt: string }>;
+    };
+  } | null>(null);
+  const [countdownNowMs, setCountdownNowMs] = useState(() => Date.now());
+  const [copiedReferralLink, setCopiedReferralLink] = useState(false);
   const [isEditingVerification, setIsEditingVerification] = useState(false);
   const [isSubmittingVerification, setIsSubmittingVerification] = useState(false);
   const [fullScreenImage, setFullScreenImage] = useState<string | null>(null);
@@ -2137,6 +2214,76 @@ export default function App() {
     };
   }, []);
 
+  const loadTenantDashboard = async () => {
+    if (!auth.currentUser) return;
+    try {
+      const data = await apiRequest<{
+        profile?: { firstName: string; surname: string; contactInfo: string; email: string };
+        subscription?: {
+          plan: 'tenant' | 'user';
+          monthlyFeeZar: number;
+          status: string;
+          referralCode?: string;
+          startedAt?: string;
+          expiresAt?: string;
+          updatedAt: string;
+        } | null;
+        balances?: {
+          totalProfitZar: number;
+          tenantSubProfitZar: number;
+          userSubProfitZar: number;
+        };
+        network?: {
+          totalMembers: number;
+          activeTenants: number;
+          activeUsers: number;
+          members: Array<{ uid: string; name: string; plan: string; joinedAt: string }>;
+        };
+      }>('/api/tenant/dashboard');
+      if (data?.subscription !== undefined) {
+        setActiveSubscription(data.subscription || null);
+      }
+      if (data?.profile) {
+        setUserProfileDetails(data.profile);
+        setTenantFirstName(data.profile.firstName || '');
+        setTenantSurname(data.profile.surname || '');
+        setTenantContactInfo(data.profile.contactInfo || '');
+      }
+      if (data?.balances && data?.network) {
+        setTenantDashboardData({ balances: data.balances, network: data.network });
+      }
+    } catch {
+      // Ignore transient dashboard sync failures
+    }
+  };
+
+  // Capture ?tenantRef= invite link param when opening the app
+  useEffect(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const refCode = params.get('tenantRef')?.trim();
+      if (refCode) {
+        localStorage.setItem('timegig_tenant_ref', refCode.toUpperCase());
+        params.delete('tenantRef');
+        const cleanQuery = params.toString();
+        const nextUrl = `${window.location.pathname}${cleanQuery ? `?${cleanQuery}` : ''}${window.location.hash}`;
+        window.history.replaceState({}, '', nextUrl);
+      }
+    } catch {
+      // Ignore query parse failures
+    }
+  }, []);
+
+  // Tick small subscription countdown timer every second while a subscription exists
+  useEffect(() => {
+    if (!activeSubscription?.expiresAt) return;
+    setCountdownNowMs(Date.now());
+    const timer = window.setInterval(() => {
+      setCountdownNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [activeSubscription?.expiresAt]);
+
   // Re-sync protected user data & load persisted offline notifications whenever Firebase Auth user changes
   useEffect(() => {
     const key = `mapsphere_notif_feed_${firebaseUser?.uid || 'guest'}`;
@@ -2153,6 +2300,18 @@ export default function App() {
       syncGigApplications();
       syncMarketplaceOrders();
       void loadNotificationPreferencesAndInbox();
+      const pendingTenantRef = localStorage.getItem('timegig_tenant_ref');
+      if (pendingTenantRef) {
+        void apiRequest('/api/tenant/attach-referral', {
+          method: 'POST',
+          body: JSON.stringify({ referralCode: pendingTenantRef }),
+        })
+          .then(() => {
+            localStorage.removeItem('timegig_tenant_ref');
+          })
+          .catch(() => undefined);
+      }
+      void loadTenantDashboard();
       if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted' && offlineAlertsEnabled) {
         void syncPushSubscriptionWithServer(false);
       } else if (
@@ -2170,6 +2329,10 @@ export default function App() {
       setMarketplaceOrders([]);
       setPushSubscribed(false);
       setNotificationPrefs(DEFAULT_NOTIFICATION_PREFERENCES);
+      setActiveSubscription(null);
+      setUserProfileDetails(null);
+      setTenantDashboardData(null);
+      setIsEditingTenantProfile(false);
     }
   }, [firebaseUser]);
 
@@ -3628,6 +3791,27 @@ export default function App() {
   return (
     <div className="fixed inset-0 w-full h-[100dvh] overflow-hidden bg-slate-950 font-sans">
       
+      {/* 5-Second Startup Splash Screen */}
+      {showStartupSplash && (
+        <div
+          className={`fixed inset-0 z-[100] flex flex-col items-center justify-center bg-gradient-to-br from-slate-950 via-emerald-950 to-slate-900 px-6 transition-opacity duration-400 ${
+            isSplashFading ? 'opacity-0 pointer-events-none' : 'opacity-100'
+          }`}
+        >
+          <div className="flex flex-col items-center gap-5 text-center">
+            <div className="w-24 h-24 rounded-3xl bg-gradient-to-br from-emerald-500 to-emerald-700 shadow-2xl shadow-emerald-500/30 border border-white/20 flex items-center justify-center animate-pulse">
+              <MapPin className="w-12 h-12 text-white" />
+            </div>
+            <h1 className="text-5xl sm:text-6xl font-black tracking-tight text-white">
+              New<span className="text-emerald-400">Gigs</span>
+            </h1>
+            <div className="w-40 h-1.5 rounded-full bg-white/15 overflow-hidden mt-2">
+              <div className="w-full h-full bg-emerald-400 rounded-full animate-pulse" />
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Map Container */}
       <div ref={mapRef} className="absolute inset-x-0 top-0 bottom-[54px] z-0" />
 
@@ -3858,29 +4042,31 @@ export default function App() {
       {/* BOTTOM MENU BAR (ALWAYS VISIBLE, Z-40, WECHAT NATIVE STYLE) */}
       <div className="fixed bottom-0 left-0 right-0 z-40 bg-[#F7F7F7]/95 dark:bg-[#191919]/95 backdrop-blur-md border-t border-[#E5E5E5] dark:border-[#262626] h-[54px] px-1.5 flex items-center justify-around select-none shadow-[0_-2px_10px_rgba(0,0,0,0.04)]">
         {[
-          { id: 'seekers', name: 'Seekers' },
-          { id: 'referrals', name: 'Referrals' },
-          { id: 'gigs', name: 'GiGs' },
-          { id: 'marketplace', name: 'Marketplace' },
-          { id: 'profile', name: 'Profile' },
+          { id: 'seekers', name: 'Seekers', targetModal: 'Seekers' },
+          { id: 'referrals', name: 'Referrals', targetModal: 'Referrals' },
+          { id: 'gigs', name: 'GiGs', targetModal: 'GiGs' },
+          { id: 'marketplace', name: 'Marketplace', targetModal: 'Marketplace' },
+          { id: 'profile', name: activeSubscription?.plan === 'tenant' ? 'Tenant dash' : 'Profile', targetModal: 'Profile' },
         ].map((item) => {
           const isActive =
-            (item.name === 'Marketplace' && isMarketplaceOpen) ||
-            (item.name !== 'Marketplace' && activeMenuModal === item.name);
+            (item.targetModal === 'Marketplace' && isMarketplaceOpen) ||
+            (item.targetModal !== 'Marketplace' && activeMenuModal === item.targetModal);
           return (
             <button
               key={item.id}
               onClick={() => {
                 playClickSound();
-                if (item.name === 'Marketplace') {
+                if (item.targetModal === 'Marketplace') {
                   stopCamera();
                   setIsMarketplaceOpen(true);
                   setActiveMenuModal(null);
                 } else {
-                  if (item.name !== 'Profile') {
+                  if (item.targetModal !== 'Profile') {
                     stopCamera();
+                  } else if (auth.currentUser) {
+                    void loadTenantDashboard();
                   }
-                  setActiveMenuModal(item.name);
+                  setActiveMenuModal(item.targetModal);
                   setIsMarketplaceOpen(false);
                   setHiredSeeker(null);
                   setHireSuccess(false);
@@ -3896,7 +4082,7 @@ export default function App() {
                 <FacebookNavIcon name={item.name} active={isActive} />
               </div>
               <span
-                className={`text-[10px] leading-tight mt-0.5 tracking-tight transition-colors ${
+                className={`text-[10px] leading-tight mt-0.5 tracking-tight transition-colors whitespace-nowrap ${
                   isActive ? 'font-semibold text-[#000000]' : 'font-normal text-[#000000]'
                 }`}
               >
@@ -4292,31 +4478,65 @@ export default function App() {
         </div>
       )}
 
-      {/* FULL SCREEN PROFILE VIEW */}
-      {activeMenuModal === 'Profile' && (
+      {/* FULL SCREEN PROFILE / TENANT DASH VIEW */}
+      {activeMenuModal === 'Profile' && (() => {
+        const isTenantDash = Boolean(firebaseUser && activeSubscription?.plan === 'tenant');
+        const displayFirstName = userProfileDetails?.firstName || (firebaseUser?.displayName ? firebaseUser.displayName.split(/\s+/)[0] : firebaseUser?.email?.split('@')[0] || '');
+        const displaySurname = userProfileDetails?.surname || (firebaseUser?.displayName ? firebaseUser.displayName.split(/\s+/).slice(1).join(' ') : '');
+        const displayFullName = [displayFirstName, displaySurname].filter(Boolean).join(' ') || 'Tenant Member';
+        const tenantReferralUrl =
+          typeof window !== 'undefined' && activeSubscription?.referralCode
+            ? `${window.location.origin}/?tenantRef=${encodeURIComponent(activeSubscription.referralCode)}`
+            : '';
+        const totalProfitZar = tenantDashboardData?.balances.totalProfitZar ?? 0;
+        const tenantSubProfitZar = tenantDashboardData?.balances.tenantSubProfitZar ?? 0;
+        const userSubProfitZar = tenantDashboardData?.balances.userSubProfitZar ?? 0;
+        const activeTenantRefs = tenantDashboardData?.network.activeTenants ?? 0;
+        const activeUserRefs = tenantDashboardData?.network.activeUsers ?? 0;
+        const totalNetworkMembers = tenantDashboardData?.network.totalMembers ?? 0;
+
+        return (
         <div className="fixed inset-0 z-30 bg-slate-100 flex flex-col animate-in slide-in-from-bottom duration-200 pb-16">
           <FloatingWallpaper />
 
-          {/* Profile Top Bar */}
+          {/* Profile / Tenant Dash Top Bar */}
           <div className="relative z-10 bg-white border-b border-slate-200 px-4 py-3 flex items-center justify-between gap-3 shrink-0 shadow-sm">
-            <div className="flex items-center gap-3">
+            <div className="flex items-center gap-3 min-w-0">
               <button
                 onClick={() => {
                   playClickSound();
                   stopCamera();
                   setActiveMenuModal(null);
                 }}
-                className="p-2 rounded-full hover:bg-slate-100 text-slate-700 transition-colors"
+                className="p-2 rounded-full hover:bg-slate-100 text-slate-700 transition-colors shrink-0"
                 title="Back to Map"
               >
                 <ArrowLeft className="w-5 h-5" />
               </button>
-              <div className="flex items-center gap-2">
-                <UserIcon className="w-5 h-5 text-purple-600" />
-                <h3 className="font-bold text-base text-slate-900">Profile</h3>
+              <div className="flex items-center gap-2 min-w-0">
+                {isTenantDash ? (
+                  <Crown className="w-5 h-5 text-amber-600 shrink-0" />
+                ) : (
+                  <UserIcon className="w-5 h-5 text-purple-600 shrink-0" />
+                )}
+                <h3 className="font-bold text-base text-slate-900 truncate whitespace-nowrap">
+                  {isTenantDash ? 'Tenant Dash' : 'Profile'}
+                </h3>
               </div>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  playClickSound();
+                  setShowSubscriptionsModal(true);
+                }}
+                className="p-2 rounded-full bg-amber-50 hover:bg-amber-100 text-amber-600 border border-amber-200 transition-colors"
+                title="Subscriptions"
+                aria-label="Subscriptions"
+              >
+                <Crown className="w-5 h-5" />
+              </button>
               {firebaseUser && (
                 <button
                   onClick={() => {
@@ -4329,17 +4549,305 @@ export default function App() {
                   <Settings className="w-5 h-5 text-slate-800" />
                 </button>
               )}
-              <span className={`px-2.5 py-1 rounded-full text-[10px] font-bold uppercase ${isVerified ? 'bg-emerald-100 text-emerald-800' : isVerificationPending ? 'bg-amber-100 text-amber-900 border border-amber-300' : 'bg-slate-100 text-slate-700'}`}>
-                {isVerified ? 'Verified Account' : isVerificationPending ? 'Pending (24h Review) • Active' : 'Verification Required'}
+              <span className="text-[11px] font-medium text-slate-600 whitespace-nowrap hidden sm:inline">
+                {isVerified ? 'Verified' : isVerificationPending ? 'Pending Review' : 'Unverified'}
               </span>
             </div>
           </div>
 
-          {/* Profile Full-Screen Content */}
+          {/* Small Subscription Countdown Timer at the Top */}
+          {firebaseUser && activeSubscription && (
+            <div className="relative z-10 bg-slate-900 text-white px-4 py-1.5 flex items-center justify-between text-[11px] shrink-0">
+              <span className="font-medium text-slate-300 truncate">
+                {activeSubscription.plan === 'tenant' ? 'Tenant Sub (R299,99/mo)' : 'User Sub (R29,99/mo)'}
+              </span>
+              <div className="flex items-center gap-1.5 font-mono tabular-nums shrink-0">
+                <Clock className="w-3 h-3 text-amber-400" />
+                <span className="font-semibold text-white">
+                  {formatCountdownShort(activeSubscription.expiresAt, countdownNowMs)}
+                </span>
+              </div>
+            </div>
+          )}
+
+          {/* Profile / Tenant Dash Full-Screen Content */}
           <div className="relative z-10 flex-1 overflow-y-auto p-4 sm:p-6">
-            <div className="max-w-lg mx-auto bg-white rounded-3xl shadow-sm border border-slate-200/80 p-5 sm:p-6 space-y-4">
+            <div className={`${isTenantDash ? 'max-w-2xl' : 'max-w-lg'} mx-auto space-y-4`}>
+              {firebaseUser ? (
+                isTenantDash ? (
+                <div className="space-y-4">
+                  {/* 1. Tenant Identity Card: Face Selfie Logo, Name & Surname, Email, Contact Information */}
+                  <div className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-4">
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="flex items-center gap-3.5 min-w-0">
+                        <img
+                          src={userSelfie}
+                          alt="Tenant Face Selfie Logo"
+                          onClick={() => setFullScreenImage(userSelfie)}
+                          className="w-16 h-16 rounded-full object-cover border-2 border-amber-500 shadow-sm cursor-pointer hover:scale-105 transition-transform shrink-0"
+                          title="Click to view selfie full screen"
+                        />
+                        <div className="min-w-0 space-y-0.5">
+                          <h4 className="font-bold text-base text-slate-900 truncate">{displayFullName}</h4>
+                          <p className="text-xs text-slate-600 truncate flex items-center gap-1.5">
+                            <Mail className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                            <span className="truncate">{userProfileDetails?.email || firebaseUser.email}</span>
+                          </p>
+                          <p className="text-xs text-slate-600 truncate flex items-center gap-1.5">
+                            <Phone className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                            <span className="truncate">
+                              {userProfileDetails?.contactInfo ? userProfileDetails.contactInfo : 'Add contact number'}
+                            </span>
+                          </p>
+                          <div className="pt-1 flex items-center gap-2 text-[11px] text-slate-500">
+                            <span>Name: {displayFirstName || '—'}</span>
+                            <span aria-hidden="true">·</span>
+                            <span>Surname: {displaySurname || '—'}</span>
+                          </div>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          playClickSound();
+                          setTenantFirstName(displayFirstName);
+                          setTenantSurname(displaySurname);
+                          setTenantContactInfo(userProfileDetails?.contactInfo || '');
+                          setIsEditingTenantProfile((prev) => !prev);
+                        }}
+                        className="px-3 py-1.5 min-h-[36px] rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-700 flex items-center gap-1.5 shrink-0 transition-colors"
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                        <span>{isEditingTenantProfile ? 'Close' : 'Edit'}</span>
+                      </button>
+                    </div>
+
+                    {isEditingTenantProfile && (
+                      <form
+                        onSubmit={async (e) => {
+                          e.preventDefault();
+                          playClickSound();
+                          setIsSavingTenantProfile(true);
+                          try {
+                            const res = await apiRequest<{
+                              profile: { firstName: string; surname: string; contactInfo: string; email: string };
+                            }>('/api/profile/me', {
+                              method: 'PATCH',
+                              body: JSON.stringify({
+                                firstName: tenantFirstName.trim(),
+                                surname: tenantSurname.trim(),
+                                contactInfo: tenantContactInfo.trim(),
+                              }),
+                            });
+                            if (res?.profile) {
+                              setUserProfileDetails(res.profile);
+                            }
+                            setIsEditingTenantProfile(false);
+                            showToast('Tenant details saved.');
+                          } catch (err: any) {
+                            showToast(err?.message || 'Could not save profile details.');
+                          } finally {
+                            setIsSavingTenantProfile(false);
+                          }
+                        }}
+                        className="pt-3 border-t border-slate-100 space-y-3"
+                      >
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                          <div>
+                            <label className="block text-[11px] font-medium text-slate-600 mb-1">Name</label>
+                            <input
+                              type="text"
+                              required
+                              value={tenantFirstName}
+                              onChange={(e) => setTenantFirstName(e.target.value)}
+                              placeholder="First name"
+                              className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-amber-500"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[11px] font-medium text-slate-600 mb-1">Surname</label>
+                            <input
+                              type="text"
+                              required
+                              value={tenantSurname}
+                              onChange={(e) => setTenantSurname(e.target.value)}
+                              placeholder="Surname"
+                              className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-amber-500"
+                            />
+                          </div>
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-medium text-slate-600 mb-1">Contact Information</label>
+                          <input
+                            type="text"
+                            value={tenantContactInfo}
+                            onChange={(e) => setTenantContactInfo(e.target.value)}
+                            placeholder="Phone or WhatsApp number"
+                            className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-amber-500"
+                          />
+                        </div>
+                        <div className="flex items-center justify-end gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setIsEditingTenantProfile(false)}
+                            className="px-4 py-2 rounded-xl border border-slate-200 text-xs font-semibold text-slate-600 hover:bg-slate-50"
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="submit"
+                            disabled={isSavingTenantProfile}
+                            className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold flex items-center gap-1.5"
+                          >
+                            {isSavingTenantProfile && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                            <span>Save Details</span>
+                          </button>
+                        </div>
+                      </form>
+                    )}
+                  </div>
+
+                  {/* 2. Profit Balances Section: Total Profit Balance, Tenant Sub Profit & User Sub Profit */}
+                  <div className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-4">
+                    <div className="flex items-center justify-between">
+                      <div>
+                        <p className="text-xs font-medium text-slate-500">Total Profit Balance</p>
+                        <p className="mt-1 text-2xl sm:text-3xl font-bold font-mono tabular-nums text-slate-900">
+                          {formatZarAmount(totalProfitZar)}
+                        </p>
+                      </div>
+                      <div className="w-10 h-10 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-700 flex items-center justify-center shrink-0">
+                        <Wallet className="w-5 h-5" />
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-3 pt-3 border-t border-slate-100">
+                      <div className="p-3 rounded-xl bg-amber-50/70 border border-amber-200/80 space-y-1">
+                        <p className="text-[11px] font-medium text-slate-600">Tenant Sub Profit</p>
+                        <p className="text-lg sm:text-xl font-bold font-mono tabular-nums text-slate-900">
+                          {formatZarAmount(tenantSubProfitZar)}
+                        </p>
+                        <p className="text-[11px] text-slate-500 tabular-nums">
+                          {activeTenantRefs} active Tenant {activeTenantRefs === 1 ? 'sub' : 'subs'}
+                        </p>
+                      </div>
+
+                      <div className="p-3 rounded-xl bg-emerald-50/70 border border-emerald-200/80 space-y-1">
+                        <p className="text-[11px] font-medium text-slate-600">User Sub Profit</p>
+                        <p className="text-lg sm:text-xl font-bold font-mono tabular-nums text-slate-900">
+                          {formatZarAmount(userSubProfitZar)}
+                        </p>
+                        <p className="text-[11px] text-slate-500 tabular-nums">
+                          {activeUserRefs} active User {activeUserRefs === 1 ? 'sub' : 'subs'}
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* 3. Tenant Referral Link & Network Builder */}
+                  <div className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <h4 className="font-bold text-sm text-slate-900">Tenant Referral Link</h4>
+                        <p className="text-xs text-slate-500">Share this link to build your network and earn passive monthly income.</p>
+                      </div>
+                      <span className="text-xs font-mono tabular-nums font-semibold text-slate-700 shrink-0">
+                        {totalNetworkMembers} members
+                      </span>
+                    </div>
+
+                    <div className="px-3 py-2.5 bg-slate-50 border border-slate-200 rounded-xl font-mono text-xs text-slate-700 truncate select-all">
+                      {tenantReferralUrl || 'Generating referral link...'}
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <button
+                        type="button"
+                        disabled={!tenantReferralUrl}
+                        onClick={async () => {
+                          playClickSound();
+                          if (!tenantReferralUrl) return;
+                          try {
+                            await navigator.clipboard.writeText(tenantReferralUrl);
+                            setCopiedReferralLink(true);
+                            showToast('Tenant referral link copied!');
+                            setTimeout(() => setCopiedReferralLink(false), 2500);
+                          } catch {
+                            showToast('Copy failed — select and copy link manually.');
+                          }
+                        }}
+                        className="min-h-[44px] py-2 px-3 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-800 text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors"
+                      >
+                        {copiedReferralLink ? <Check className="w-4 h-4 text-emerald-600" /> : <Copy className="w-4 h-4" />}
+                        <span>{copiedReferralLink ? 'Copied' : 'Copy Link'}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={!tenantReferralUrl}
+                        onClick={async () => {
+                          playClickSound();
+                          if (!tenantReferralUrl) return;
+                          if (navigator.share) {
+                            try {
+                              await navigator.share({
+                                title: 'Join NewGigs via my Tenant Referral Link',
+                                text: 'Join NewGigs and subscribe to activate your account.',
+                                url: tenantReferralUrl,
+                              });
+                              return;
+                            } catch {
+                              // User cancelled or share unsupported, fall back to clipboard
+                            }
+                          }
+                          try {
+                            await navigator.clipboard.writeText(tenantReferralUrl);
+                            setCopiedReferralLink(true);
+                            showToast('Referral link copied for sharing!');
+                            setTimeout(() => setCopiedReferralLink(false), 2500);
+                          } catch {
+                            showToast('Share unavailable — use Copy Link.');
+                          }
+                        }}
+                        className="min-h-[44px] py-2 px-3 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors"
+                      >
+                        <Share2 className="w-4 h-4" />
+                        <span>Share Link</span>
+                      </button>
+                    </div>
+
+                    {tenantDashboardData && tenantDashboardData.network.members.length > 0 ? (
+                      <div className="pt-2 border-t border-slate-100 space-y-1.5">
+                        <p className="text-[11px] font-semibold text-slate-600">Recent Network Signups</p>
+                        <div className="divide-y divide-slate-100">
+                          {tenantDashboardData.network.members.slice(0, 6).map((member) => (
+                            <div key={member.uid} className="py-2 flex items-center justify-between text-xs">
+                              <span className="font-medium text-slate-800 truncate">{member.name}</span>
+                              <span className="text-[11px] text-slate-500 shrink-0">
+                                {member.plan === 'tenant'
+                                  ? 'Tenant Sub'
+                                  : member.plan === 'user'
+                                    ? 'User Sub'
+                                    : 'Joined'}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    ) : (
+                      <p className="pt-1 text-[11px] text-slate-500">
+                        No referrals yet. Share your Tenant referral link to start growing your network.
+                      </p>
+                    )}
+                  </div>
+                </div>
+                ) : null
+              ) : null}
+
+              <div className={`bg-white rounded-2xl border border-slate-200 p-5 sm:p-6 space-y-4 ${isTenantDash ? '' : 'rounded-3xl shadow-sm'}`}>
               {firebaseUser ? (
                 <div className="space-y-4">
+                  {!isTenantDash && (
                   <div className="flex items-center gap-3.5 pb-4 border-b border-slate-100">
                     <img 
                       src={userSelfie} 
@@ -4352,13 +4860,15 @@ export default function App() {
                       <h4 className="font-bold text-base text-slate-900">{firebaseUser.displayName || firebaseUser.email?.split('@')[0]}</h4>
                       <p className="text-xs text-slate-500">{firebaseUser.email}</p>
                       <div className="flex items-center gap-1.5 mt-1.5">
-                        <span className="px-2 py-0.5 rounded-full bg-purple-100 text-purple-700 text-[10px] font-semibold">{activeCurrency.code} ({activeCurrency.symbol})</span>
-                        <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${isVerified ? 'bg-emerald-100 text-emerald-800' : isVerificationPending ? 'bg-amber-100 text-amber-900 border border-amber-300' : 'bg-slate-100 text-slate-700'}`}>
-                          {isVerified ? 'Verified Account' : isVerificationPending ? 'Pending (24h Review) • Full App Access' : 'Verification Required'}
+                        <span className="text-[11px] font-medium text-purple-700">{activeCurrency.code} ({activeCurrency.symbol})</span>
+                        <span aria-hidden="true" className="text-slate-300">·</span>
+                        <span className={`text-[11px] font-semibold ${isVerified ? 'text-emerald-700' : isVerificationPending ? 'text-amber-700' : 'text-slate-600'}`}>
+                          {isVerified ? 'Verified Account' : isVerificationPending ? 'Pending (24h Review)' : 'Verification Required'}
                         </span>
                       </div>
                     </div>
                   </div>
+                  )}
 
                   {/* Verified Account Card */}
                   {isVerified && (
@@ -4835,10 +5345,12 @@ export default function App() {
                   </form>
                 </div>
               )}
+              </div>
             </div>
           </div>
         </div>
-      )}
+        );
+      })()}
 
       {/* MODALS FOR OTHER FEATURES */}
       {activeMenuModal && activeMenuModal !== 'Profile' && (
@@ -8797,6 +9309,204 @@ export default function App() {
             >
               Got It
             </button>
+          </div>
+        </div>
+      )}
+
+      {/* PROFILE SUBSCRIPTIONS POP-UP MODAL (2 SIDE-BY-SIDE CARDS) */}
+      {showSubscriptionsModal && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-2.5 sm:p-4">
+          <div className="bg-white rounded-3xl shadow-2xl border border-slate-100 w-full max-w-xl p-4 sm:p-6 space-y-4">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-100">
+              <h3 className="font-bold text-base text-slate-900 flex items-center gap-2">
+                <Crown className="w-5 h-5 text-amber-500" />
+                <span>Subscriptions</span>
+              </h3>
+              <button
+                type="button"
+                onClick={() => {
+                  playClickSound();
+                  setShowSubscriptionsModal(false);
+                }}
+                className="p-1.5 rounded-full hover:bg-slate-100 text-slate-400 hover:text-slate-600"
+                aria-label="Close subscriptions"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2.5 sm:gap-4 items-stretch">
+              {/* First Card: Tenant Sub */}
+              <div
+                className={`flex flex-col justify-between rounded-2xl border-2 p-3 sm:p-4 transition-all ${
+                  activeSubscription?.plan === 'tenant'
+                    ? 'border-amber-500 bg-amber-50/70 shadow-md'
+                    : 'border-amber-200 bg-gradient-to-b from-amber-50/40 to-white'
+                }`}
+              >
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-1">
+                    <div className="w-8 h-8 rounded-xl bg-amber-100 text-amber-700 flex items-center justify-center shrink-0">
+                      <Crown className="w-4 h-4" />
+                    </div>
+                    {activeSubscription?.plan === 'tenant' && (
+                      <span className="px-2 py-0.5 bg-amber-500 text-white text-[9px] font-bold uppercase rounded-full">
+                        Active
+                      </span>
+                    )}
+                  </div>
+                  <div>
+                    <h4 className="font-extrabold text-sm sm:text-base text-slate-900">Tenant Sub</h4>
+                    <div className="mt-1 flex items-baseline gap-1">
+                      <span className="text-lg sm:text-2xl font-black text-amber-700">R299,99</span>
+                      <span className="text-[10px] sm:text-xs font-medium text-slate-500">/month</span>
+                    </div>
+                  </div>
+                  <p className="text-[11px] sm:text-xs text-slate-600 leading-relaxed">
+                    Become a Tenant and earn a monthly passive income through user subscriptions. Monthly subscription fee of R299,99 keeps your Tenant account active.
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  disabled={isUpdatingSubscription}
+                  onClick={async () => {
+                    playClickSound();
+                    if (!firebaseUser) {
+                      setShowSubscriptionsModal(false);
+                      showToast('Please sign in inside Profile to activate Tenant Sub.');
+                      return;
+                    }
+                    setIsUpdatingSubscription(true);
+                    try {
+                      const res = await apiRequest<{
+                        subscription: {
+                          plan: 'tenant' | 'user';
+                          monthlyFeeZar: number;
+                          status: string;
+                          referralCode?: string;
+                          startedAt?: string;
+                          expiresAt?: string;
+                          updatedAt: string;
+                        };
+                      }>('/api/subscriptions/select', {
+                        method: 'POST',
+                        body: JSON.stringify({
+                          plan: 'tenant',
+                          referralCode: localStorage.getItem('timegig_tenant_ref') || '',
+                        }),
+                      });
+                      if (res?.subscription) {
+                        setActiveSubscription(res.subscription);
+                      }
+                      localStorage.removeItem('timegig_tenant_ref');
+                      setShowSubscriptionsModal(false);
+                      setActiveMenuModal('Profile');
+                      showToast('Tenant Sub (R299,99/month) activated! Welcome to Tenant Dash.');
+                      void loadTenantDashboard();
+                      void loadNotificationPreferencesAndInbox();
+                    } catch (err: any) {
+                      showToast(err?.message || 'Could not update subscription.');
+                    } finally {
+                      setIsUpdatingSubscription(false);
+                    }
+                  }}
+                  className={`mt-3 w-full py-2 px-2.5 rounded-xl text-[11px] sm:text-xs font-bold transition-colors flex items-center justify-center gap-1 ${
+                    activeSubscription?.plan === 'tenant'
+                      ? 'bg-amber-600 text-white shadow-sm'
+                      : 'bg-amber-500 hover:bg-amber-600 text-white shadow-md shadow-amber-500/20'
+                  }`}
+                >
+                  <CreditCard className="w-3.5 h-3.5 shrink-0" />
+                  <span>{activeSubscription?.plan === 'tenant' ? 'Tenant Active' : 'Select Tenant'}</span>
+                </button>
+              </div>
+
+              {/* Second Card: User Sub */}
+              <div
+                className={`flex flex-col justify-between rounded-2xl border-2 p-3 sm:p-4 transition-all ${
+                  activeSubscription?.plan === 'user'
+                    ? 'border-emerald-500 bg-emerald-50/70 shadow-md'
+                    : 'border-emerald-200 bg-gradient-to-b from-emerald-50/40 to-white'
+                }`}
+              >
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-1">
+                    <div className="w-8 h-8 rounded-xl bg-emerald-100 text-emerald-700 flex items-center justify-center shrink-0">
+                      <UserIcon className="w-4 h-4" />
+                    </div>
+                    {activeSubscription?.plan === 'user' && (
+                      <span className="px-2 py-0.5 bg-emerald-600 text-white text-[9px] font-bold uppercase rounded-full">
+                        Active
+                      </span>
+                    )}
+                  </div>
+                  <div>
+                    <h4 className="font-extrabold text-sm sm:text-base text-slate-900">User Sub</h4>
+                    <div className="mt-1 flex items-baseline gap-1">
+                      <span className="text-lg sm:text-2xl font-black text-emerald-700">R29,99</span>
+                      <span className="text-[10px] sm:text-xs font-medium text-slate-500">/month</span>
+                    </div>
+                  </div>
+                  <p className="text-[11px] sm:text-xs text-slate-600 leading-relaxed">
+                    Use the app and pay a monthly subscription fee of R29,99 to keep your User account active.
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  disabled={isUpdatingSubscription}
+                  onClick={async () => {
+                    playClickSound();
+                    if (!firebaseUser) {
+                      setShowSubscriptionsModal(false);
+                      showToast('Please sign in inside Profile to activate User Sub.');
+                      return;
+                    }
+                    setIsUpdatingSubscription(true);
+                    try {
+                      const res = await apiRequest<{
+                        subscription: {
+                          plan: 'tenant' | 'user';
+                          monthlyFeeZar: number;
+                          status: string;
+                          referralCode?: string;
+                          startedAt?: string;
+                          expiresAt?: string;
+                          updatedAt: string;
+                        };
+                      }>('/api/subscriptions/select', {
+                        method: 'POST',
+                        body: JSON.stringify({
+                          plan: 'user',
+                          referralCode: localStorage.getItem('timegig_tenant_ref') || '',
+                        }),
+                      });
+                      if (res?.subscription) {
+                        setActiveSubscription(res.subscription);
+                      }
+                      localStorage.removeItem('timegig_tenant_ref');
+                      setShowSubscriptionsModal(false);
+                      showToast('User Sub (R29,99/month) activated!');
+                      void loadTenantDashboard();
+                      void loadNotificationPreferencesAndInbox();
+                    } catch (err: any) {
+                      showToast(err?.message || 'Could not update subscription.');
+                    } finally {
+                      setIsUpdatingSubscription(false);
+                    }
+                  }}
+                  className={`mt-3 w-full py-2 px-2.5 rounded-xl text-[11px] sm:text-xs font-bold transition-colors flex items-center justify-center gap-1 ${
+                    activeSubscription?.plan === 'user'
+                      ? 'bg-emerald-700 text-white shadow-sm'
+                      : 'bg-emerald-600 hover:bg-emerald-500 text-white shadow-md shadow-emerald-600/20'
+                  }`}
+                >
+                  <CreditCard className="w-3.5 h-3.5 shrink-0" />
+                  <span>{activeSubscription?.plan === 'user' ? 'User Active' : 'Select User'}</span>
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       )}
