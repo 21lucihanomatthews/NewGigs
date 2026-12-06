@@ -84,7 +84,10 @@ googleProvider.setCustomParameters({
   prompt: 'select_account'
 });
 
+const API_BASE_URL = ((import.meta as any).env?.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
+
 async function apiRequest<T = any>(url: string, options: RequestInit = {}, retries = 2): Promise<T> {
+  const resolvedUrl = url.startsWith('/') && API_BASE_URL ? `${API_BASE_URL}${url}` : url;
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     ...((options.headers as Record<string, string>) || {})
@@ -100,7 +103,18 @@ async function apiRequest<T = any>(url: string, options: RequestInit = {}, retri
 
   for (let attempt = 0; attempt <= retries; attempt++) {
     try {
-      const res = await fetch(url, { ...options, headers });
+      const res = await fetch(resolvedUrl, { ...options, headers });
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        const textBody = await res.text().catch(() => '');
+        if (textBody.trim().startsWith('<')) {
+          throw new Error(`API endpoint unreachable (${res.status}). Configure VITE_API_BASE_URL if hosted separately.`);
+        }
+        if (!res.ok) {
+          throw new Error(`Request failed (${res.status})`);
+        }
+        return {} as T;
+      }
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         throw new Error(data?.error || `Request failed (${res.status})`);
@@ -2016,8 +2030,13 @@ export default function App() {
     const connectWs = () => {
       if (disposed) return;
       try {
-        const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-        ws = new WebSocket(`${wsProtocol}//${window.location.host}/ws`);
+        const wsTarget = API_BASE_URL
+          ? (() => {
+              const parsed = new URL(API_BASE_URL);
+              return `${parsed.protocol === 'https:' ? 'wss:' : 'ws:'}//${parsed.host}/ws`;
+            })()
+          : `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}/ws`;
+        ws = new WebSocket(wsTarget);
         ws.onerror = () => {
           // Gracefully handled; triggers onclose
         };
@@ -2773,7 +2792,26 @@ export default function App() {
 
     handleGetLocation(map);
 
+    const handleViewportChange = () => {
+      window.scrollTo(0, 0);
+      map.invalidateSize({ animate: false });
+    };
+    const settleTimer = window.setTimeout(handleViewportChange, 250);
+    window.addEventListener('resize', handleViewportChange);
+    window.visualViewport?.addEventListener('resize', handleViewportChange);
+    const resizeObserver =
+      typeof ResizeObserver !== 'undefined' && mapRef.current
+        ? new ResizeObserver(() => map.invalidateSize({ animate: false }))
+        : null;
+    if (resizeObserver && mapRef.current) {
+      resizeObserver.observe(mapRef.current);
+    }
+
     return () => {
+      window.clearTimeout(settleTimer);
+      window.removeEventListener('resize', handleViewportChange);
+      window.visualViewport?.removeEventListener('resize', handleViewportChange);
+      resizeObserver?.disconnect();
       map.remove();
       mapInstanceRef.current = null;
       seekerMarkersLayerRef.current = null;
@@ -3588,13 +3626,13 @@ export default function App() {
   };
 
   return (
-    <div className="relative w-screen h-screen overflow-hidden bg-slate-950 font-sans pb-16">
+    <div className="fixed inset-0 w-full h-[100dvh] overflow-hidden bg-slate-950 font-sans">
       
       {/* Map Container */}
-      <div ref={mapRef} className="absolute inset-0 w-full h-full z-0" />
+      <div ref={mapRef} className="absolute inset-x-0 top-0 bottom-[54px] z-0" />
 
       {/* Top Search Bar + Navigating Board Stack */}
-      <div className="absolute top-4 left-1/2 transform -translate-x-1/2 z-30 w-full max-w-2xl px-4 flex flex-col gap-2.5 pointer-events-none">
+      <div className="fixed top-[max(0.75rem,env(safe-area-inset-top))] left-1/2 -translate-x-1/2 z-30 w-full max-w-2xl px-3 sm:px-4 flex flex-col gap-2.5 pointer-events-none">
         <div className="relative pointer-events-auto">
           <div className="flex items-center bg-white/95 backdrop-blur-md border border-slate-200/80 rounded-3xl shadow-2xl px-5 py-3.5">
             <Search className="w-5 h-5 text-slate-400 mr-3 shrink-0" />
@@ -3736,7 +3774,7 @@ export default function App() {
       </div>
 
       {/* Side Bubble Controls */}
-      <div className="absolute bottom-28 right-6 z-20 flex flex-col gap-2.5">
+      <div className="fixed bottom-[70px] right-3 sm:right-6 z-20 flex flex-col gap-2.5">
         
         {/* Offline Connectivity Indicator */}
         {!isOnline && (
