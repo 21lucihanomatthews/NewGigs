@@ -9314,7 +9314,15 @@ export default function App() {
       )}
 
       {/* PROFILE SUBSCRIPTIONS POP-UP MODAL (2 SIDE-BY-SIDE CARDS) */}
-      {showSubscriptionsModal && (
+      {showSubscriptionsModal && (() => {
+        const hasExpired = Boolean(
+          activeSubscription?.expiresAt &&
+          Number.isFinite(Date.parse(activeSubscription.expiresAt)) &&
+          Date.parse(activeSubscription.expiresAt) <= countdownNowMs
+        );
+        const isSubscriptionLocked = Boolean(activeSubscription && !hasExpired);
+
+        return (
         <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-2.5 sm:p-4">
           <div className="bg-white rounded-3xl shadow-2xl border border-slate-100 w-full max-w-xl p-4 sm:p-6 space-y-4">
             <div className="flex items-center justify-between pb-3 border-b border-slate-100">
@@ -9335,13 +9343,29 @@ export default function App() {
               </button>
             </div>
 
+            {isSubscriptionLocked && activeSubscription && (
+              <div className="p-3 rounded-2xl bg-slate-900 text-white flex items-center justify-between gap-3 text-xs">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Lock className="w-4 h-4 text-amber-400 shrink-0" />
+                  <span className="truncate">
+                    {activeSubscription.plan === 'tenant' ? 'Tenant Sub' : 'User Sub'} is locked until your current cycle ends.
+                  </span>
+                </div>
+                <span className="font-mono tabular-nums font-semibold text-amber-300 shrink-0">
+                  {formatCountdownShort(activeSubscription.expiresAt, countdownNowMs)}
+                </span>
+              </div>
+            )}
+
             <div className="grid grid-cols-2 gap-2.5 sm:gap-4 items-stretch">
               {/* First Card: Tenant Sub */}
               <div
                 className={`flex flex-col justify-between rounded-2xl border-2 p-3 sm:p-4 transition-all ${
-                  activeSubscription?.plan === 'tenant'
+                  activeSubscription?.plan === 'tenant' && !hasExpired
                     ? 'border-amber-500 bg-amber-50/70 shadow-md'
-                    : 'border-amber-200 bg-gradient-to-b from-amber-50/40 to-white'
+                    : isSubscriptionLocked
+                      ? 'border-slate-200 bg-slate-50/70 opacity-75'
+                      : 'border-amber-200 bg-gradient-to-b from-amber-50/40 to-white'
                 }`}
               >
                 <div className="space-y-2">
@@ -9349,7 +9373,7 @@ export default function App() {
                     <div className="w-8 h-8 rounded-xl bg-amber-100 text-amber-700 flex items-center justify-center shrink-0">
                       <Crown className="w-4 h-4" />
                     </div>
-                    {activeSubscription?.plan === 'tenant' && (
+                    {activeSubscription?.plan === 'tenant' && !hasExpired && (
                       <span className="px-2 py-0.5 bg-amber-500 text-white text-[9px] font-bold uppercase rounded-full">
                         Active
                       </span>
@@ -9369,9 +9393,13 @@ export default function App() {
 
                 <button
                   type="button"
-                  disabled={isUpdatingSubscription}
+                  disabled={isUpdatingSubscription || isSubscriptionLocked}
                   onClick={async () => {
                     playClickSound();
+                    if (isSubscriptionLocked) {
+                      showToast('Subscriptions are locked until your current subscription ends.');
+                      return;
+                    }
                     if (!firebaseUser) {
                       setShowSubscriptionsModal(false);
                       showToast('Please sign in inside Profile to activate Tenant Sub.');
@@ -9412,22 +9440,36 @@ export default function App() {
                     }
                   }}
                   className={`mt-3 w-full py-2 px-2.5 rounded-xl text-[11px] sm:text-xs font-bold transition-colors flex items-center justify-center gap-1 ${
-                    activeSubscription?.plan === 'tenant'
-                      ? 'bg-amber-600 text-white shadow-sm'
-                      : 'bg-amber-500 hover:bg-amber-600 text-white shadow-md shadow-amber-500/20'
+                    activeSubscription?.plan === 'tenant' && !hasExpired
+                      ? 'bg-amber-600 text-white shadow-sm cursor-not-allowed'
+                      : isSubscriptionLocked
+                        ? 'bg-slate-200 text-slate-500 cursor-not-allowed'
+                        : 'bg-amber-500 hover:bg-amber-600 text-white shadow-md shadow-amber-500/20'
                   }`}
                 >
-                  <CreditCard className="w-3.5 h-3.5 shrink-0" />
-                  <span>{activeSubscription?.plan === 'tenant' ? 'Tenant Active' : 'Select Tenant'}</span>
+                  {isSubscriptionLocked ? (
+                    <Lock className="w-3.5 h-3.5 shrink-0" />
+                  ) : (
+                    <CreditCard className="w-3.5 h-3.5 shrink-0" />
+                  )}
+                  <span>
+                    {activeSubscription?.plan === 'tenant' && !hasExpired
+                      ? 'Active · Locked'
+                      : isSubscriptionLocked
+                        ? 'Locked'
+                        : 'Select Tenant'}
+                  </span>
                 </button>
               </div>
 
               {/* Second Card: User Sub */}
               <div
                 className={`flex flex-col justify-between rounded-2xl border-2 p-3 sm:p-4 transition-all ${
-                  activeSubscription?.plan === 'user'
+                  activeSubscription?.plan === 'user' && !hasExpired
                     ? 'border-emerald-500 bg-emerald-50/70 shadow-md'
-                    : 'border-emerald-200 bg-gradient-to-b from-emerald-50/40 to-white'
+                    : isSubscriptionLocked
+                      ? 'border-slate-200 bg-slate-50/70 opacity-75'
+                      : 'border-emerald-200 bg-gradient-to-b from-emerald-50/40 to-white'
                 }`}
               >
                 <div className="space-y-2">
@@ -9435,7 +9477,7 @@ export default function App() {
                     <div className="w-8 h-8 rounded-xl bg-emerald-100 text-emerald-700 flex items-center justify-center shrink-0">
                       <UserIcon className="w-4 h-4" />
                     </div>
-                    {activeSubscription?.plan === 'user' && (
+                    {activeSubscription?.plan === 'user' && !hasExpired && (
                       <span className="px-2 py-0.5 bg-emerald-600 text-white text-[9px] font-bold uppercase rounded-full">
                         Active
                       </span>
@@ -9455,9 +9497,13 @@ export default function App() {
 
                 <button
                   type="button"
-                  disabled={isUpdatingSubscription}
+                  disabled={isUpdatingSubscription || isSubscriptionLocked}
                   onClick={async () => {
                     playClickSound();
+                    if (isSubscriptionLocked) {
+                      showToast('Subscriptions are locked until your current subscription ends.');
+                      return;
+                    }
                     if (!firebaseUser) {
                       setShowSubscriptionsModal(false);
                       showToast('Please sign in inside Profile to activate User Sub.');
@@ -9497,19 +9543,32 @@ export default function App() {
                     }
                   }}
                   className={`mt-3 w-full py-2 px-2.5 rounded-xl text-[11px] sm:text-xs font-bold transition-colors flex items-center justify-center gap-1 ${
-                    activeSubscription?.plan === 'user'
-                      ? 'bg-emerald-700 text-white shadow-sm'
-                      : 'bg-emerald-600 hover:bg-emerald-500 text-white shadow-md shadow-emerald-600/20'
+                    activeSubscription?.plan === 'user' && !hasExpired
+                      ? 'bg-emerald-700 text-white shadow-sm cursor-not-allowed'
+                      : isSubscriptionLocked
+                        ? 'bg-slate-200 text-slate-500 cursor-not-allowed'
+                        : 'bg-emerald-600 hover:bg-emerald-500 text-white shadow-md shadow-emerald-600/20'
                   }`}
                 >
-                  <CreditCard className="w-3.5 h-3.5 shrink-0" />
-                  <span>{activeSubscription?.plan === 'user' ? 'User Active' : 'Select User'}</span>
+                  {isSubscriptionLocked ? (
+                    <Lock className="w-3.5 h-3.5 shrink-0" />
+                  ) : (
+                    <CreditCard className="w-3.5 h-3.5 shrink-0" />
+                  )}
+                  <span>
+                    {activeSubscription?.plan === 'user' && !hasExpired
+                      ? 'Active · Locked'
+                      : isSubscriptionLocked
+                        ? 'Locked'
+                        : 'Select User'}
+                  </span>
                 </button>
               </div>
             </div>
           </div>
         </div>
-      )}
+        );
+      })()}
 
       {/* INLINE TOAST NOTIFICATION */}
       {toastMessage && (

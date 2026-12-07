@@ -1225,11 +1225,13 @@ async function startServer() {
         .run(referralCode, startedAt, expiresAt, uid);
     }
 
+    const isExpired = Boolean(expiresAt && Number.isFinite(Date.parse(expiresAt)) && Date.parse(expiresAt) <= Date.now());
+
     return {
       uid: String(row.uid || uid),
       plan,
       monthlyFeeZar: Number(row.monthlyFeeZar || (plan === 'tenant' ? 299.99 : 29.99)),
-      status: String(row.status || 'active'),
+      status: isExpired ? 'expired' : String(row.status || 'active'),
       referralCode,
       startedAt,
       expiresAt,
@@ -1255,15 +1257,12 @@ async function startServer() {
     const parts = (authUser.name || '').trim().split(/\s+/).filter(Boolean);
     const defaultFirst = parts[0] || authUser.email.split('@')[0] || '';
     const defaultSurname = parts.length > 1 ? parts.slice(1).join(' ') : '';
-    const seekerRow = sqlite
-      .prepare('SELECT contact FROM seekers WHERE uid = ? ORDER BY createdAt DESC LIMIT 1')
-      .get(authUser.uid) as { contact?: string } | undefined;
 
     return {
       uid: authUser.uid,
       firstName: defaultFirst,
       surname: defaultSurname,
-      contactInfo: String(seekerRow?.contact || ''),
+      contactInfo: '',
       email: authUser.email || '',
       updatedAt: '',
     };
@@ -1335,9 +1334,23 @@ async function startServer() {
     const nowIso = new Date(nowMs).toISOString();
     const expiresAt = new Date(nowMs + THIRTY_DAYS_MS).toISOString();
 
-    const existingSub = sqlite
-      .prepare('SELECT referralCode FROM user_subscriptions WHERE uid = ? LIMIT 1')
-      .get(authUser.uid) as { referralCode?: string } | undefined;
+    const existingSubRaw = sqlite
+      .prepare('SELECT uid, plan, monthlyFeeZar, status, referralCode, startedAt, expiresAt, updatedAt FROM user_subscriptions WHERE uid = ? LIMIT 1')
+      .get(authUser.uid) as Record<string, unknown> | undefined;
+    const existingSub = hydrateSubscriptionRow(authUser.uid, existingSubRaw);
+
+    if (existingSub) {
+      const existingExpiresMs = Date.parse(existingSub.expiresAt);
+      if (Number.isFinite(existingExpiresMs) && existingExpiresMs > nowMs) {
+        const activePlanLabel = existingSub.plan === 'tenant' ? 'Tenant Sub' : 'User Sub';
+        res.status(403).json({
+          error: `Subscription locked: your ${activePlanLabel} cannot be changed until it ends on ${new Date(existingExpiresMs).toLocaleDateString()}.`,
+          subscription: existingSub,
+        });
+        return;
+      }
+    }
+
     const referralCode =
       plan === 'tenant'
         ? existingSub?.referralCode || makeTenantReferralCode(authUser.uid)
