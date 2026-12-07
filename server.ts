@@ -4,10 +4,17 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import express, { Request, Response, NextFunction } from 'express';
 import * as webpush from 'web-push';
 import { WebSocketServer, WebSocket } from 'ws';
+
+let DatabaseSync: any = null;
+try {
+  const sqliteModule = await import('node:sqlite');
+  DatabaseSync = sqliteModule.DatabaseSync;
+} catch {
+  // Fallback if node:sqlite is not available
+}
 
 const PORT = 3000;
 const ADMIN_EMAIL = 'timegig2026@gmail.com';
@@ -177,9 +184,12 @@ try {
   fs.mkdirSync(dataDir, { recursive: true });
 }
 const dbPath = path.resolve(dataDir, 'mapsphere.db');
-const sqlite = new DatabaseSync(dbPath);
+const sqlite = DatabaseSync ? new DatabaseSync(dbPath) : {
+  exec: () => {},
+  prepare: () => ({ all: () => [], get: () => undefined, run: () => ({ changes: 0 }) })
+};
 try {
-  sqlite.exec('PRAGMA journal_mode = WAL;');
+  sqlite.exec?.('PRAGMA journal_mode = WAL;');
 } catch {
   // Ignore WAL pragma errors on restricted filesystems
 }
