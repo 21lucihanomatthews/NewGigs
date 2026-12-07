@@ -599,19 +599,65 @@ function mapCategoryToAlertType(category?: string): NotificationAlert['type'] {
   }
 }
 
-// Floating Wallpaper Tools Component
+// Permanent Holiday Wallpaper Backdrop Component
 function FloatingWallpaper() {
   return (
-    <div className="absolute inset-0 overflow-hidden pointer-events-none z-0 opacity-10">
-      <Compass className="absolute top-10 left-12 w-16 h-16 text-slate-500 animate-pulse" />
-      <MapPin className="absolute top-20 right-16 w-20 h-20 text-slate-600 animate-bounce" style={{ animationDuration: '6s' }} />
-      <Wrench className="absolute bottom-16 left-20 w-14 h-14 text-slate-500 animate-pulse" />
-      <Hammer className="absolute bottom-24 right-24 w-16 h-16 text-slate-600 animate-pulse" />
-      <Navigation className="absolute top-1/2 left-8 w-12 h-12 text-slate-500 animate-spin" style={{ animationDuration: '20s' }} />
-      <Ruler className="absolute top-1/3 right-10 w-16 h-16 text-slate-600 animate-pulse" />
-      <Globe className="absolute bottom-8 left-1/3 w-20 h-20 text-slate-500 animate-pulse" />
-      <Layers className="absolute top-16 left-1/2 w-14 h-14 text-slate-600 animate-pulse" />
-      <Shield className="absolute bottom-1/2 right-12 w-16 h-16 text-slate-500 animate-pulse" />
+    <div className="absolute inset-0 overflow-hidden pointer-events-none z-0 opacity-15">
+      <Gift className="absolute top-10 left-10 w-16 h-16 text-red-600 animate-pulse" />
+      <Sparkles className="absolute top-20 right-14 w-16 h-16 text-amber-500 animate-pulse" />
+      <svg viewBox="0 0 24 24" className="absolute bottom-20 left-16 w-16 h-16 text-emerald-700" fill="none" stroke="currentColor" strokeWidth="1.6">
+        <path d="M12 2L5 11h4l-3 6h12l-3-6h4L12 2z" />
+        <path d="M12 17v5" />
+      </svg>
+      <svg viewBox="0 0 24 24" className="absolute top-1/2 left-8 w-12 h-12 text-sky-600 animate-spin" style={{ animationDuration: '24s' }} fill="none" stroke="currentColor" strokeWidth="1.6">
+        <path d="M12 2v20M2 12h20M4.9 4.9l14.2 14.2M19.1 4.9L4.9 19.1" strokeLinecap="round" />
+      </svg>
+      <svg viewBox="0 0 24 24" className="absolute top-1/3 right-10 w-14 h-14 text-red-600 animate-spin" style={{ animationDuration: '28s' }} fill="none" stroke="currentColor" strokeWidth="1.6">
+        <path d="M12 2v20M2 12h20M4.9 4.9l14.2 14.2M19.1 4.9L4.9 19.1" strokeLinecap="round" />
+      </svg>
+      <Star className="absolute bottom-24 right-24 w-16 h-16 text-amber-500 animate-pulse" />
+      <Gift className="absolute bottom-8 left-1/3 w-14 h-14 text-emerald-700 animate-pulse" />
+      <Sparkles className="absolute top-16 left-1/2 w-12 h-12 text-red-500 animate-pulse" />
+      <MapPin className="absolute bottom-1/2 right-12 w-14 h-14 text-emerald-700 animate-bounce" style={{ animationDuration: '6s' }} />
+    </div>
+  );
+}
+
+const HOLIDAY_SNOWFLAKES = [
+  { left: '4%', size: 12, duration: '13s', delay: '0s', opacity: 0.5 },
+  { left: '13%', size: 10, duration: '16s', delay: '-4s', opacity: 0.42 },
+  { left: '24%', size: 14, duration: '14s', delay: '-8s', opacity: 0.52 },
+  { left: '36%', size: 11, duration: '18s', delay: '-2s', opacity: 0.38 },
+  { left: '49%', size: 13, duration: '15s', delay: '-6s', opacity: 0.48 },
+  { left: '61%', size: 10, duration: '17s', delay: '-11s', opacity: 0.4 },
+  { left: '74%', size: 14, duration: '13.5s', delay: '-3s', opacity: 0.5 },
+  { left: '86%', size: 11, duration: '15.5s', delay: '-9s', opacity: 0.45 },
+  { left: '94%', size: 13, duration: '14.5s', delay: '-5s', opacity: 0.48 },
+];
+
+function HolidaySnowOverlay() {
+  return (
+    <div className="fixed inset-0 pointer-events-none z-10 overflow-hidden" aria-hidden="true">
+      {HOLIDAY_SNOWFLAKES.map((flake, idx) => (
+        <svg
+          key={idx}
+          viewBox="0 0 24 24"
+          className="holiday-snowflake absolute top-0 text-white drop-shadow-[0_1px_2px_rgba(15,23,42,0.35)]"
+          style={{
+            left: flake.left,
+            width: flake.size,
+            height: flake.size,
+            animationDuration: flake.duration,
+            animationDelay: flake.delay,
+            opacity: flake.opacity,
+          }}
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.8"
+        >
+          <path d="M12 2v20M2 12h20M4.9 4.9l14.2 14.2M19.1 4.9L4.9 19.1" strokeLinecap="round" />
+        </svg>
+      ))}
     </div>
   );
 }
@@ -801,8 +847,8 @@ function LocationAutocompleteInput({
 
 // Facebook-Style Native Vector Navigation Icons (Friends, Notifications, Video/Feed, Marketplace, Menu)
 function FacebookNavIcon({ name, active }: { name: string; active: boolean }) {
-  const activeColor = '#000000';
-  const inactiveColor = '#000000';
+  const activeColor = '#B91C1C';
+  const inactiveColor = '#064E3B';
 
   return (
     <div className="relative w-7 h-7 flex items-center justify-center transition-transform">
@@ -3789,24 +3835,28 @@ export default function App() {
   };
 
   return (
-    <div className="fixed inset-0 w-full h-[100dvh] overflow-hidden bg-slate-950 font-sans">
+    <div className="fixed inset-0 w-full h-[100dvh] overflow-hidden bg-emerald-950 font-sans">
       
-      {/* 5-Second Startup Splash Screen */}
+      {/* 5-Second Holiday Startup Splash Screen */}
       {showStartupSplash && (
         <div
-          className={`fixed inset-0 z-[100] flex flex-col items-center justify-center bg-gradient-to-br from-slate-950 via-emerald-950 to-slate-900 px-6 transition-opacity duration-400 ${
+          className={`fixed inset-0 z-[100] flex flex-col items-center justify-center bg-gradient-to-br from-red-950 via-emerald-950 to-slate-950 px-6 transition-opacity duration-400 ${
             isSplashFading ? 'opacity-0 pointer-events-none' : 'opacity-100'
           }`}
         >
+          <div className="holiday-garland-strip fixed top-0 inset-x-0 h-1.5" />
           <div className="flex flex-col items-center gap-5 text-center">
-            <div className="w-24 h-24 rounded-3xl bg-gradient-to-br from-emerald-500 to-emerald-700 shadow-2xl shadow-emerald-500/30 border border-white/20 flex items-center justify-center animate-pulse">
-              <MapPin className="w-12 h-12 text-white" />
+            <div className="w-24 h-24 rounded-3xl bg-gradient-to-br from-red-600 via-rose-600 to-emerald-700 shadow-2xl shadow-red-600/30 border border-amber-300/40 flex items-center justify-center animate-pulse">
+              <MapPin className="w-12 h-12 text-amber-100" />
             </div>
             <h1 className="text-5xl sm:text-6xl font-black tracking-tight text-white">
-              New<span className="text-emerald-400">Gigs</span>
+              New<span className="text-amber-300">Gigs</span>
             </h1>
-            <div className="w-40 h-1.5 rounded-full bg-white/15 overflow-hidden mt-2">
-              <div className="w-full h-full bg-emerald-400 rounded-full animate-pulse" />
+            <p className="text-xs font-medium tracking-wide text-emerald-200/90">
+              Holiday Season Edition
+            </p>
+            <div className="w-40 h-1.5 rounded-full bg-white/15 overflow-hidden mt-1">
+              <div className="holiday-garland-strip w-full h-full rounded-full animate-pulse" />
             </div>
           </div>
         </div>
@@ -3815,11 +3865,15 @@ export default function App() {
       {/* Map Container */}
       <div ref={mapRef} className="absolute inset-x-0 top-0 bottom-[54px] z-0" />
 
+      {/* Permanent Holiday Snow Overlay */}
+      <HolidaySnowOverlay />
+
       {/* Top Search Bar + Navigating Board Stack */}
       <div className="fixed top-[max(0.75rem,env(safe-area-inset-top))] left-1/2 -translate-x-1/2 z-30 w-full max-w-2xl px-3 sm:px-4 flex flex-col gap-2.5 pointer-events-none">
         <div className="relative pointer-events-auto">
-          <div className="flex items-center bg-white/95 backdrop-blur-md border border-slate-200/80 rounded-3xl shadow-2xl px-5 py-3.5">
-            <Search className="w-5 h-5 text-slate-400 mr-3 shrink-0" />
+          <div className="relative overflow-hidden flex items-center bg-white/95 backdrop-blur-md border border-red-200/90 rounded-3xl shadow-2xl px-5 py-3.5 ring-1 ring-amber-400/25">
+            <div className="holiday-garland-strip absolute top-0 inset-x-0 h-[2.5px]" />
+            <Search className="w-5 h-5 text-red-600 mr-3 shrink-0" />
             <input
               type="text"
               value={searchQuery}
@@ -3827,7 +3881,7 @@ export default function App() {
               placeholder="Search address, street, location, province..."
               className="w-full bg-transparent text-sm text-slate-900 placeholder-slate-400 focus:outline-none font-medium"
             />
-            {isSearching && <Loader2 className="w-4 h-4 text-blue-500 animate-spin shrink-0 ml-2" />}
+            {isSearching && <Loader2 className="w-4 h-4 text-emerald-600 animate-spin shrink-0 ml-2" />}
             {searchQuery && !isSearching && (
               <button
                 type="button"
@@ -3984,14 +4038,14 @@ export default function App() {
                 setNotifViewMode('feed');
                 setActiveMenuModal('Notifications');
               }}
-              className={`w-11 h-11 bg-white/95 backdrop-blur-md hover:bg-white rounded-full shadow-xl border border-slate-200/80 flex items-center justify-center transition-all transform hover:scale-105 active:scale-95 relative ${
-                isBellRinging ? 'text-rose-600 ring-4 ring-rose-400/40 animate-bounce' : 'text-slate-700 hover:text-blue-600'
+              className={`w-11 h-11 bg-white/95 backdrop-blur-md hover:bg-white rounded-full shadow-xl border border-red-200/90 flex items-center justify-center transition-all transform hover:scale-105 active:scale-95 relative ${
+                isBellRinging ? 'text-red-600 ring-4 ring-red-400/40 animate-bounce' : 'text-emerald-800 hover:text-red-600'
               }`}
               title="Notifications"
             >
               <Bell className={`w-4 h-4 ${isBellRinging ? 'animate-pulse' : ''}`} />
               {unreadCount > 0 && (
-                <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 bg-rose-500 text-white text-[9px] font-bold rounded-full border-2 border-white flex items-center justify-center shadow-sm">
+                <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 bg-red-600 text-white text-[9px] font-bold rounded-full border-2 border-white flex items-center justify-center shadow-sm">
                   {unreadCount > 9 ? '9+' : unreadCount}
                 </span>
               )}
@@ -4002,16 +4056,16 @@ export default function App() {
         {/* My Location Bubble Button */}
         <button
           onClick={() => handleGetLocation()}
-          className="w-11 h-11 bg-white/95 backdrop-blur-md hover:bg-white text-slate-700 hover:text-blue-600 rounded-full shadow-xl border border-slate-200/80 flex items-center justify-center transition-all transform hover:scale-105 active:scale-95 group"
+          className="w-11 h-11 bg-white/95 backdrop-blur-md hover:bg-white text-emerald-800 hover:text-red-600 rounded-full shadow-xl border border-red-200/90 flex items-center justify-center transition-all transform hover:scale-105 active:scale-95 group"
           title="My Location"
         >
-          <Crosshair className={`w-4 h-4 ${locationStatus === 'locating' ? 'animate-spin text-blue-600' : 'group-hover:rotate-45 transition-transform'}`} />
+          <Crosshair className={`w-4 h-4 ${locationStatus === 'locating' ? 'animate-spin text-red-600' : 'group-hover:rotate-45 transition-transform'}`} />
         </button>
 
         {/* Zoom In Bubble Button */}
         <button
           onClick={handleZoomIn}
-          className="w-11 h-11 bg-white/95 backdrop-blur-md hover:bg-white text-slate-700 hover:text-blue-600 rounded-full shadow-xl border border-slate-200/80 flex items-center justify-center transition-all transform hover:scale-105 active:scale-95"
+          className="w-11 h-11 bg-white/95 backdrop-blur-md hover:bg-white text-emerald-800 hover:text-red-600 rounded-full shadow-xl border border-red-200/90 flex items-center justify-center transition-all transform hover:scale-105 active:scale-95"
           title="Zoom In"
         >
           <Plus className="w-4 h-4" />
@@ -4020,7 +4074,7 @@ export default function App() {
         {/* Zoom Out Bubble Button */}
         <button
           onClick={handleZoomOut}
-          className="w-11 h-11 bg-white/95 backdrop-blur-md hover:bg-white text-slate-700 hover:text-blue-600 rounded-full shadow-xl border border-slate-200/80 flex items-center justify-center transition-all transform hover:scale-105 active:scale-95"
+          className="w-11 h-11 bg-white/95 backdrop-blur-md hover:bg-white text-emerald-800 hover:text-red-600 rounded-full shadow-xl border border-red-200/90 flex items-center justify-center transition-all transform hover:scale-105 active:scale-95"
           title="Zoom Out"
         >
           <Minus className="w-4 h-4" />
@@ -4030,7 +4084,7 @@ export default function App() {
         <button
           onClick={handleSatelliteToggle}
           className={`w-11 h-11 backdrop-blur-md rounded-full shadow-xl border flex items-center justify-center transition-all transform hover:scale-105 active:scale-95 ${
-            isSatellite ? 'bg-blue-600 text-white border-blue-600 shadow-blue-600/30' : 'bg-white/95 hover:bg-white text-slate-700 border-slate-200/80'
+            isSatellite ? 'bg-emerald-700 text-white border-emerald-600 shadow-emerald-700/30' : 'bg-white/95 hover:bg-white text-emerald-800 border-red-200/90'
           }`}
           title="Toggle Satellite View"
         >
@@ -4039,8 +4093,9 @@ export default function App() {
 
       </div>
 
-      {/* BOTTOM MENU BAR (ALWAYS VISIBLE, Z-40, WECHAT NATIVE STYLE) */}
-      <div className="fixed bottom-0 left-0 right-0 z-40 bg-[#F7F7F7]/95 dark:bg-[#191919]/95 backdrop-blur-md border-t border-[#E5E5E5] dark:border-[#262626] h-[54px] px-1.5 flex items-center justify-around select-none shadow-[0_-2px_10px_rgba(0,0,0,0.04)]">
+      {/* BOTTOM MENU BAR (ALWAYS VISIBLE, Z-40, HOLIDAY FROSTED THEME) */}
+      <div className="fixed bottom-0 left-0 right-0 z-40 bg-gradient-to-r from-red-50/95 via-white/95 to-emerald-50/95 backdrop-blur-md border-t border-red-200/80 h-[54px] px-1.5 flex items-center justify-around select-none shadow-[0_-2px_10px_rgba(185,28,28,0.08)]">
+        <div className="holiday-garland-strip absolute top-0 inset-x-0 h-[2px]" />
         {[
           { id: 'seekers', name: 'Seekers', targetModal: 'Seekers' },
           { id: 'referrals', name: 'Referrals', targetModal: 'Referrals' },
@@ -4083,7 +4138,7 @@ export default function App() {
               </div>
               <span
                 className={`text-[10px] leading-tight mt-0.5 tracking-tight transition-colors whitespace-nowrap ${
-                  isActive ? 'font-semibold text-[#000000]' : 'font-normal text-[#000000]'
+                  isActive ? 'font-semibold text-[#B91C1C]' : 'font-normal text-[#064E3B]'
                 }`}
               >
                 {item.name}
@@ -4095,11 +4150,12 @@ export default function App() {
 
       {/* FULL SCREEN MARKETPLACE VIEW */}
       {isMarketplaceOpen && (
-        <div className="fixed inset-0 z-30 bg-gray-100 flex flex-col animate-in slide-in-from-bottom duration-200 pb-16">
+        <div className="fixed inset-0 z-30 bg-gradient-to-b from-red-50/70 via-slate-50 to-emerald-50/70 flex flex-col animate-in slide-in-from-bottom duration-200 pb-16">
           <FloatingWallpaper />
           
           {/* Marketplace Header with Search, Sell Item Icon & Back Button */}
-          <div className="relative z-10 bg-white border-b border-gray-200 px-4 py-3 flex items-center gap-3 shrink-0 shadow-sm">
+          <div className="relative z-10 bg-white/95 border-b border-red-200/80 px-4 py-3 flex items-center gap-3 shrink-0 shadow-sm">
+            <div className="holiday-garland-strip absolute top-0 inset-x-0 h-[2.5px]" />
             <button
               onClick={() => {
                 playClickSound();
@@ -4496,11 +4552,12 @@ export default function App() {
         const totalNetworkMembers = tenantDashboardData?.network.totalMembers ?? 0;
 
         return (
-        <div className="fixed inset-0 z-30 bg-slate-100 flex flex-col animate-in slide-in-from-bottom duration-200 pb-16">
+        <div className="fixed inset-0 z-30 bg-gradient-to-b from-red-50/70 via-slate-50 to-emerald-50/70 flex flex-col animate-in slide-in-from-bottom duration-200 pb-16">
           <FloatingWallpaper />
 
           {/* Profile / Tenant Dash Top Bar */}
-          <div className="relative z-10 bg-white border-b border-slate-200 px-4 py-3 flex items-center justify-between gap-3 shrink-0 shadow-sm">
+          <div className="relative z-10 bg-white/95 border-b border-red-200/80 px-4 py-3 flex items-center justify-between gap-3 shrink-0 shadow-sm">
+            <div className="holiday-garland-strip absolute top-0 inset-x-0 h-[2.5px]" />
             <div className="flex items-center gap-3 min-w-0">
               <button
                 onClick={() => {
@@ -5355,12 +5412,13 @@ export default function App() {
       {/* MODALS FOR OTHER FEATURES */}
       {activeMenuModal && activeMenuModal !== 'Profile' && (
         <div className="fixed inset-0 z-30 bg-black/50 backdrop-blur-sm flex items-center justify-center p-4 pb-20">
-          <div className="relative bg-white rounded-3xl shadow-2xl border border-slate-100 w-full max-w-md p-6 space-y-4 animate-in fade-in zoom-in duration-200 max-h-[80vh] flex flex-col overflow-hidden">
+          <div className="relative bg-white rounded-3xl shadow-2xl border border-red-200/90 w-full max-w-md p-6 space-y-4 animate-in fade-in zoom-in duration-200 max-h-[80vh] flex flex-col overflow-hidden">
+            <div className="holiday-garland-strip absolute top-0 inset-x-0 h-1 z-20" />
             
             <FloatingWallpaper />
 
             {/* Modal Header */}
-            <div className="relative z-10 flex items-center justify-between pb-3 border-b border-slate-100 shrink-0">
+            <div className="relative z-10 flex items-center justify-between pb-3 border-b border-red-100 shrink-0">
               <h3 className="font-bold text-base text-slate-900 flex items-center gap-2">
                 {activeMenuModal === 'Seekers' && <Users className="w-5 h-5 text-blue-600" />}
                 {activeMenuModal === 'Referrals' && <Gift className="w-5 h-5 text-emerald-600" />}

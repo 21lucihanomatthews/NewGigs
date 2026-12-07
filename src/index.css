@@ -107,3 +107,47 @@ body,
 .market-indigo-halo {
   animation: slowGreenHalo 3.2s ease-in-out infinite;
 }
+
+@keyframes holidaySnowfall {
+  0% {
+    transform: translate3d(0, -12vh, 0) rotate(0deg);
+    opacity: 0;
+  }
+  12% {
+    opacity: 0.72;
+  }
+  88% {
+    opacity: 0.68;
+  }
+  100% {
+    transform: translate3d(18px, 108vh, 0) rotate(360deg);
+    opacity: 0;
+  }
+}
+
+.holiday-snowflake {
+  animation-name: holidaySnowfall;
+  animation-timing-function: linear;
+  animation-iteration-count: infinite;
+  will-change: transform, opacity;
+}
+
+.holiday-garland-strip {
+  background: linear-gradient(
+    90deg,
+    #b91c1c 0%,
+    #f59e0b 20%,
+    #047857 40%,
+    #dc2626 60%,
+    #f59e0b 80%,
+    #047857 100%
+  );
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .holiday-snowflake {
+    animation: none !important;
+    opacity: 0.25 !important;
+  }
+}
+
