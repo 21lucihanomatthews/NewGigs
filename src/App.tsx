@@ -89,10 +89,10 @@ googleProvider.setCustomParameters({
   prompt: 'select_account'
 });
 
-const API_BASE_URL = ((import.meta as any).env?.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
+const API_BASE_URL = ((import.meta as any).env?.VITE_API_BASE_URL || (typeof window !== 'undefined' ? window.location.origin : '')).trim().replace(/\/+$/, '');
 
 async function apiRequest<T = any>(url: string, options: RequestInit = {}, retries = 2): Promise<T> {
-  const resolvedUrl = url.startsWith('/') && API_BASE_URL ? `${API_BASE_URL}${url}` : url;
+  const resolvedUrl = url.startsWith('/') ? `${API_BASE_URL}${url}` : url;
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     ...((options.headers as Record<string, string>) || {})
