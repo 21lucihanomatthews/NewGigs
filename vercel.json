@@ -1,7 +1,12 @@
 {
   "functions": {
+    "api/**/*.ts": {
+      "includeFiles": "firebase-applet-config.json",
+      "maxDuration": 30
+    },
     "api/[...path].ts": {
-      "includeFiles": "firebase-applet-config.json"
+      "includeFiles": "firebase-applet-config.json",
+      "maxDuration": 30
     }
   },
   "headers": [
@@ -22,7 +27,7 @@
   ],
   "rewrites": [
     {
-      "source": "/((?!api/|sw\\.js|manifest\\.webmanifest|icon\\.svg|pwa-.*\\.png|apple-touch-icon\\.png|assets/).*)",
+      "source": "/((?!api/).*)",
       "destination": "/index.html"
     }
   ]
