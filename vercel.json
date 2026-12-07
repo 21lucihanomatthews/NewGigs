@@ -1,4 +1,9 @@
 {
+  "functions": {
+    "api/[...path].ts": {
+      "includeFiles": "firebase-applet-config.json"
+    }
+  },
   "headers": [
     {
       "source": "/sw.js",

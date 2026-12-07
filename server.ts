@@ -2,6 +2,7 @@ import 'dotenv/config';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import express, { Request, Response, NextFunction } from 'express';
@@ -11,6 +12,7 @@ import { WebSocketServer, WebSocket } from 'ws';
 const PORT = 3000;
 const ADMIN_EMAIL = 'timegig2026@gmail.com';
 const FIREBASE_CERTS_URL = 'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
+const DEFAULT_FIREBASE_PROJECT_ID = 'ai-studio-mapsphereopenstr-44e90429-dc1f-4adf-b75a-316e7846807e';
 
 process.on('uncaughtException', (err) => {
   console.warn('Process uncaughtException caught safely:', err?.message || err);
@@ -24,13 +26,22 @@ interface FirebaseConfig {
 }
 
 function loadFirebaseProjectId(): string {
-  try {
-    const raw = fs.readFileSync(path.resolve(process.cwd(), 'firebase-applet-config.json'), 'utf8');
-    const parsed = JSON.parse(raw) as FirebaseConfig;
-    return parsed.projectId || '';
-  } catch {
-    return '';
+  const candidates = [
+    path.resolve(process.cwd(), 'firebase-applet-config.json'),
+    path.resolve(import.meta.dirname || process.cwd(), 'firebase-applet-config.json'),
+  ];
+  for (const candidate of candidates) {
+    try {
+      if (fs.existsSync(candidate)) {
+        const raw = fs.readFileSync(candidate, 'utf8');
+        const parsed = JSON.parse(raw) as FirebaseConfig;
+        if (parsed.projectId) return parsed.projectId;
+      }
+    } catch {
+      // Try next candidate
+    }
   }
+  return process.env.FIREBASE_PROJECT_ID || process.env.VITE_FIREBASE_PROJECT_ID || DEFAULT_FIREBASE_PROJECT_ID;
 }
 
 const FIREBASE_PROJECT_ID = loadFirebaseProjectId();
@@ -156,13 +167,25 @@ async function requireAuth(req: AuthenticatedRequest, res: Response, next: NextF
 }
 
 // Initialize SQLite database for all non-auth user & application data
-const dataDir = path.resolve(process.cwd(), 'data');
-fs.mkdirSync(dataDir, { recursive: true });
+const preferredDataDir = process.env.VERCEL
+  ? path.resolve(os.tmpdir(), 'timegig-data')
+  : path.resolve(process.cwd(), 'data');
+let dataDir = preferredDataDir;
+try {
+  fs.mkdirSync(dataDir, { recursive: true });
+} catch {
+  dataDir = path.resolve(os.tmpdir(), 'timegig-data');
+  fs.mkdirSync(dataDir, { recursive: true });
+}
 const dbPath = path.resolve(dataDir, 'mapsphere.db');
 const sqlite = new DatabaseSync(dbPath);
+try {
+  sqlite.exec('PRAGMA journal_mode = WAL;');
+} catch {
+  // Ignore WAL pragma errors on restricted filesystems
+}
 
 sqlite.exec(`
-  PRAGMA journal_mode = WAL;
 
   CREATE TABLE IF NOT EXISTS seekers (
     id TEXT PRIMARY KEY,
@@ -931,9 +954,18 @@ function getAdminUids(): string[] {
   return Array.from(set);
 }
 
-async function startServer() {
+export function createExpressApp(options?: {
+  onBroadcastSync?: (collectionName: string, actorUid?: string) => void;
+}) {
   const app = express();
-  app.use(express.json({ limit: '15mb' }));
+  const jsonParser = express.json({ limit: '15mb' });
+  app.use((req, res, next) => {
+    if (req.body !== undefined && typeof req.body === 'object') {
+      next();
+      return;
+    }
+    jsonParser(req, res, next);
+  });
 
   app.use((req, res, next) => {
     const origin = req.headers.origin;
@@ -957,42 +989,9 @@ async function startServer() {
     next();
   });
 
-  const server = http.createServer(app);
-  const wss = new WebSocketServer({ server, path: '/ws' });
-
-  wss.on('error', (err) => {
-    console.warn('WSS server warning:', err?.message || err);
-  });
-
   function broadcastSync(collectionName: string, actorUid?: string) {
-    const payload = JSON.stringify({
-      type: 'sync',
-      collection: collectionName,
-      actorUid: actorUid || null,
-      at: Date.now(),
-    });
-    wss.clients.forEach((client) => {
-      try {
-        if (client.readyState === WebSocket.OPEN) {
-          client.send(payload);
-        }
-      } catch (err: any) {
-        console.warn('Broadcast send error:', err?.message || err);
-      }
-    });
+    options?.onBroadcastSync?.(collectionName, actorUid);
   }
-
-  wss.on('connection', (ws) => {
-    ws.on('error', (err) => {
-      // Guard against abrupt TCP resets crashing the process
-      console.warn('Client socket warning:', err?.message || err);
-    });
-    try {
-      ws.send(JSON.stringify({ type: 'connected', at: Date.now() }));
-    } catch {
-      // Socket not writable
-    }
-  });
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, storage: 'sqlite' });
@@ -2986,6 +2985,11 @@ async function startServer() {
     res.json({ item: mapMarketplaceOrderRow(updatedRow) });
   });
 
+  // Ensure unmatched /api/* endpoints return JSON 404 rather than HTML
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API route not found' });
+  });
+
   // Global API error handler
   app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
     console.warn('API error caught safely:', err?.message || err);
@@ -2994,8 +2998,58 @@ async function startServer() {
     }
   });
 
+  return app;
+}
+
+let cachedServerlessApp: express.Express | null = null;
+export function getServerlessApp(): express.Express {
+  if (!cachedServerlessApp) {
+    cachedServerlessApp = createExpressApp();
+  }
+  return cachedServerlessApp;
+}
+
+export async function startServer() {
+  let wss: WebSocketServer | null = null;
+  const app = createExpressApp({
+    onBroadcastSync: (collectionName, actorUid) => {
+      if (!wss) return;
+      const payload = JSON.stringify({
+        type: 'sync',
+        collection: collectionName,
+        actorUid: actorUid || null,
+        at: Date.now(),
+      });
+      wss.clients.forEach((client) => {
+        try {
+          if (client.readyState === WebSocket.OPEN) {
+            client.send(payload);
+          }
+        } catch (err: any) {
+          console.warn('Broadcast send error:', err?.message || err);
+        }
+      });
+    },
+  });
+
+  const server = http.createServer(app);
+  wss = new WebSocketServer({ server, path: '/ws' });
+  wss.on('error', (err) => {
+    console.warn('WSS server warning:', err?.message || err);
+  });
+  wss.on('connection', (ws) => {
+    ws.on('error', (err) => {
+      console.warn('Client socket warning:', err?.message || err);
+    });
+    try {
+      ws.send(JSON.stringify({ type: 'connected', at: Date.now() }));
+    } catch {
+      // Socket not writable
+    }
+  });
+
   // Vite dev middleware or production static serving
-  if (process.env.NODE_ENV !== 'production') {
+  if (process.env.NODE_ENV !== 'production' && !process.env.VERCEL) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
@@ -3015,4 +3069,11 @@ async function startServer() {
   });
 }
 
-startServer();
+const isDirectEntry =
+  !process.env.VERCEL &&
+  !process.env.DISABLE_SERVER_AUTOSTART &&
+  Boolean(process.argv[1] && (process.argv[1].endsWith('server.ts') || process.argv[1].endsWith('server.js')));
+
+if (isDirectEntry) {
+  void startServer();
+}
