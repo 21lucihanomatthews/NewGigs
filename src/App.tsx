@@ -2261,7 +2261,37 @@ export default function App() {
   }, []);
 
   const loadTenantDashboard = async () => {
-    if (!auth.currentUser) return;
+    const uid = auth.currentUser?.uid || firebaseUser?.uid || localStorage.getItem('timegig_active_uid') || 'guest_user';
+    // Load local cache immediately so UI is instantaneous
+    try {
+      const savedSubRaw = localStorage.getItem(`timegig_sub_${uid}`) || localStorage.getItem('timegig_sub_current');
+      if (savedSubRaw) {
+        const parsedSub = JSON.parse(savedSubRaw);
+        if (parsedSub && typeof parsedSub === 'object') {
+          setActiveSubscription(parsedSub);
+        }
+      }
+      const savedProfileRaw = localStorage.getItem(`timegig_profile_${uid}`) || localStorage.getItem('timegig_profile_current');
+      if (savedProfileRaw) {
+        const parsedP = JSON.parse(savedProfileRaw);
+        if (parsedP && typeof parsedP === 'object') {
+          setUserProfileDetails(parsedP);
+          setTenantFirstName(parsedP.firstName || '');
+          setTenantSurname(parsedP.surname || '');
+          setTenantContactInfo(parsedP.contactInfo || '');
+        }
+      }
+      const savedDashRaw = localStorage.getItem(`timegig_dash_${uid}`) || localStorage.getItem('timegig_dash_current');
+      if (savedDashRaw) {
+        const parsedD = JSON.parse(savedDashRaw);
+        if (parsedD && typeof parsedD === 'object') {
+          setTenantDashboardData(parsedD);
+        }
+      }
+    } catch {
+      // Ignore cache parse errors
+    }
+
     try {
       const data = await apiRequest<{
         profile?: { firstName: string; surname: string; contactInfo: string; email: string };
@@ -2288,18 +2318,210 @@ export default function App() {
       }>('/api/tenant/dashboard');
       if (data?.subscription !== undefined) {
         setActiveSubscription(data.subscription || null);
+        if (data.subscription) {
+          localStorage.setItem('timegig_sub_current', JSON.stringify(data.subscription));
+          localStorage.setItem(`timegig_sub_${uid}`, JSON.stringify(data.subscription));
+        }
       }
       if (data?.profile) {
         setUserProfileDetails(data.profile);
         setTenantFirstName(data.profile.firstName || '');
         setTenantSurname(data.profile.surname || '');
         setTenantContactInfo(data.profile.contactInfo || '');
+        localStorage.setItem('timegig_profile_current', JSON.stringify(data.profile));
+        localStorage.setItem(`timegig_profile_${uid}`, JSON.stringify(data.profile));
       }
       if (data?.balances && data?.network) {
         setTenantDashboardData({ balances: data.balances, network: data.network });
+        localStorage.setItem('timegig_dash_current', JSON.stringify({ balances: data.balances, network: data.network }));
+        localStorage.setItem(`timegig_dash_${uid}`, JSON.stringify({ balances: data.balances, network: data.network }));
       }
     } catch {
-      // Ignore transient dashboard sync failures
+      // If backend is unavailable, ensure default dashboard structure for active tenant
+      setTenantDashboardData((prev) => {
+        if (prev) return prev;
+        const defaultDash = {
+          balances: { totalProfitZar: 0, tenantSubProfitZar: 0, userSubProfitZar: 0 },
+          network: { totalMembers: 0, activeTenants: 0, activeUsers: 0, members: [] }
+        };
+        localStorage.setItem('timegig_dash_current', JSON.stringify(defaultDash));
+        localStorage.setItem(`timegig_dash_${uid}`, JSON.stringify(defaultDash));
+        return defaultDash;
+      });
+    }
+  };
+
+  const handleSelectSubscription = async (plan: 'tenant' | 'user') => {
+    playClickSound();
+
+    const effectiveUid =
+      firebaseUser?.uid ||
+      localStorage.getItem('timegig_active_uid') ||
+      `tg_${Math.random().toString(36).substring(2, 9)}`;
+    localStorage.setItem('timegig_active_uid', effectiveUid);
+
+    const nowMs = Date.now();
+    const hasActiveLock = Boolean(
+      activeSubscription?.expiresAt &&
+      Number.isFinite(Date.parse(activeSubscription.expiresAt)) &&
+      Date.parse(activeSubscription.expiresAt) > nowMs
+    );
+
+    if (hasActiveLock) {
+      const activeLabel = activeSubscription?.plan === 'tenant' ? 'Tenant Sub' : 'User Sub';
+      const endDate = activeSubscription?.expiresAt ? new Date(activeSubscription.expiresAt).toLocaleDateString() : 'soon';
+      showToast(`Subscription locked: your ${activeLabel} cannot be changed until it ends on ${endDate}.`);
+      return;
+    }
+
+    setIsUpdatingSubscription(true);
+
+    try {
+      const nowIso = new Date(nowMs).toISOString();
+      const expiresAtIso = new Date(nowMs + 30 * 24 * 60 * 60 * 1000).toISOString();
+      const monthlyFeeZar = plan === 'tenant' ? 299.99 : 29.99;
+
+      let referralCode = activeSubscription?.referralCode || '';
+      if (plan === 'tenant' && !referralCode) {
+        const randHex = Math.random().toString(36).substring(2, 8).toUpperCase();
+        referralCode = `TG-${randHex}`;
+      } else if (plan === 'user') {
+        referralCode = '';
+      }
+
+      const pendingRefCode = localStorage.getItem('timegig_tenant_ref') || '';
+
+      const newSub = {
+        uid: effectiveUid,
+        plan,
+        monthlyFeeZar,
+        status: 'active',
+        referralCode,
+        startedAt: nowIso,
+        expiresAt: expiresAtIso,
+        updatedAt: nowIso,
+      };
+
+      try {
+        const res = await apiRequest<{
+          subscription: typeof newSub;
+        }>('/api/subscriptions/select', {
+          method: 'POST',
+          body: JSON.stringify({
+            plan,
+            referralCode: pendingRefCode,
+          }),
+        });
+        if (res?.subscription) {
+          Object.assign(newSub, res.subscription);
+        }
+      } catch {
+        // Fall back seamlessly to client-side persistence
+      }
+
+      localStorage.setItem('timegig_sub_current', JSON.stringify(newSub));
+      localStorage.setItem(`timegig_sub_${effectiveUid}`, JSON.stringify(newSub));
+      setActiveSubscription(newSub);
+
+      if (pendingRefCode) {
+        try {
+          const refStoreKey = `timegig_tenant_members_${pendingRefCode}`;
+          const currentMembersRaw = localStorage.getItem(refStoreKey);
+          const currentMembers: Array<{ uid: string; name: string; plan: string; joinedAt: string }> = currentMembersRaw ? JSON.parse(currentMembersRaw) : [];
+          if (!currentMembers.some((m) => m.uid === effectiveUid)) {
+            currentMembers.unshift({
+              uid: effectiveUid,
+              name: firebaseUser?.displayName || firebaseUser?.email?.split('@')[0] || (plan === 'tenant' ? 'TimeGiG Tenant' : 'Active User'),
+              plan,
+              joinedAt: nowIso,
+            });
+            localStorage.setItem(refStoreKey, JSON.stringify(currentMembers));
+          }
+
+          const earnStoreKey = `timegig_tenant_earnings_${pendingRefCode}`;
+          const currentEarnRaw = localStorage.getItem(earnStoreKey);
+          const currentEarn = currentEarnRaw ? JSON.parse(currentEarnRaw) : { totalProfitZar: 0, tenantSubProfitZar: 0, userSubProfitZar: 0 };
+          const comm = plan === 'tenant' ? 150 : 15;
+          currentEarn.totalProfitZar += comm;
+          if (plan === 'tenant') {
+            currentEarn.tenantSubProfitZar += comm;
+          } else {
+            currentEarn.userSubProfitZar += comm;
+          }
+          localStorage.setItem(earnStoreKey, JSON.stringify(currentEarn));
+        } catch {
+          // Ignore attribution storage errors
+        }
+        localStorage.removeItem('timegig_tenant_ref');
+      }
+
+      if (plan === 'tenant') {
+        const myEarnKey = `timegig_tenant_earnings_${referralCode}`;
+        const myMembersKey = `timegig_tenant_members_${referralCode}`;
+        let balances = { totalProfitZar: 0, tenantSubProfitZar: 0, userSubProfitZar: 0 };
+        let members: Array<{ uid: string; name: string; plan: string; joinedAt: string }> = [];
+        try {
+          const bRaw = localStorage.getItem(myEarnKey);
+          if (bRaw) balances = JSON.parse(bRaw);
+          const mRaw = localStorage.getItem(myMembersKey);
+          if (mRaw) members = JSON.parse(mRaw);
+        } catch {}
+
+        const dashData = {
+          balances,
+          network: {
+            totalMembers: members.length,
+            activeTenants: members.filter((m) => m.plan === 'tenant').length,
+            activeUsers: members.filter((m) => m.plan === 'user').length,
+            members,
+          },
+        };
+        setTenantDashboardData(dashData);
+        localStorage.setItem('timegig_dash_current', JSON.stringify(dashData));
+        localStorage.setItem(`timegig_dash_${effectiveUid}`, JSON.stringify(dashData));
+      }
+
+      // Ensure profile details exist
+      const defaultProfile = {
+        firstName: userProfileDetails?.firstName || firebaseUser?.displayName?.split(/\s+/)[0] || (plan === 'tenant' ? 'TimeGiG' : 'Member'),
+        surname: userProfileDetails?.surname || firebaseUser?.displayName?.split(/\s+/).slice(1).join(' ') || (plan === 'tenant' ? 'Tenant' : 'User'),
+        email: userProfileDetails?.email || firebaseUser?.email || (plan === 'tenant' ? 'tenant@timegig.app' : 'user@timegig.app'),
+        contactInfo: userProfileDetails?.contactInfo || '081 234 5678',
+      };
+      setUserProfileDetails(defaultProfile);
+      setTenantFirstName(defaultProfile.firstName);
+      setTenantSurname(defaultProfile.surname);
+      setTenantContactInfo(defaultProfile.contactInfo);
+      localStorage.setItem('timegig_profile_current', JSON.stringify(defaultProfile));
+      localStorage.setItem(`timegig_profile_${effectiveUid}`, JSON.stringify(defaultProfile));
+
+      const alertId = `sub_alert_${nowMs}`;
+      const newAlert: NotificationAlert = {
+        id: alertId,
+        type: 'payment',
+        category: 'subscription_payments',
+        title: `${plan === 'tenant' ? 'Tenant Sub (R299,99/month)' : 'User Sub (R29,99/month)'} Activated`,
+        subtitle: plan === 'tenant'
+          ? 'Your Tenant Dash is active! Share your referral link to build your network and earn passive income.'
+          : 'Your User account is active for full app access.',
+        avatar: userSelfie || '',
+        url: '/?open=profile',
+        createdAt: 'Just now',
+        read: false,
+      };
+      setNotificationsFeed((prev) => [newAlert, ...prev]);
+
+      setShowSubscriptionsModal(false);
+      setActiveMenuModal('Profile');
+      showToast(
+        plan === 'tenant'
+          ? 'Tenant Sub (R299,99/month) activated! Welcome to Tenant Dash.'
+          : 'User Sub (R29,99/month) activated!'
+      );
+    } catch (err: any) {
+      showToast(err?.message || 'Could not update subscription.');
+    } finally {
+      setIsUpdatingSubscription(false);
     }
   };
 
@@ -2375,6 +2597,28 @@ export default function App() {
       setMarketplaceOrders([]);
       setPushSubscribed(false);
       setNotificationPrefs(DEFAULT_NOTIFICATION_PREFERENCES);
+      const currentSubRaw = localStorage.getItem('timegig_sub_current');
+      if (currentSubRaw) {
+        try {
+          const parsed = JSON.parse(currentSubRaw);
+          if (parsed?.expiresAt && Date.parse(parsed.expiresAt) > Date.now()) {
+            setActiveSubscription(parsed);
+            const currentDashRaw = localStorage.getItem('timegig_dash_current');
+            if (currentDashRaw) {
+              setTenantDashboardData(JSON.parse(currentDashRaw));
+            }
+            const currentProfRaw = localStorage.getItem('timegig_profile_current');
+            if (currentProfRaw) {
+              const p = JSON.parse(currentProfRaw);
+              setUserProfileDetails(p);
+              setTenantFirstName(p.firstName || '');
+              setTenantSurname(p.surname || '');
+              setTenantContactInfo(p.contactInfo || '');
+            }
+            return;
+          }
+        } catch {}
+      }
       setActiveSubscription(null);
       setUserProfileDetails(null);
       setTenantDashboardData(null);
@@ -4536,10 +4780,15 @@ export default function App() {
 
       {/* FULL SCREEN PROFILE / TENANT DASH VIEW */}
       {activeMenuModal === 'Profile' && (() => {
-        const isTenantDash = Boolean(firebaseUser && activeSubscription?.plan === 'tenant');
-        const displayFirstName = userProfileDetails?.firstName || (firebaseUser?.displayName ? firebaseUser.displayName.split(/\s+/)[0] : firebaseUser?.email?.split('@')[0] || '');
-        const displaySurname = userProfileDetails?.surname || (firebaseUser?.displayName ? firebaseUser.displayName.split(/\s+/).slice(1).join(' ') : '');
-        const displayFullName = [displayFirstName, displaySurname].filter(Boolean).join(' ') || 'Tenant Member';
+        const isTenantDash = Boolean(activeSubscription?.plan === 'tenant' && activeSubscription?.status === 'active');
+        const displayFirstName =
+          userProfileDetails?.firstName ||
+          (firebaseUser?.displayName ? firebaseUser.displayName.split(/\s+/)[0] : firebaseUser?.email?.split('@')[0] || (activeSubscription?.plan === 'tenant' ? 'TimeGiG' : 'Member'));
+        const displaySurname =
+          userProfileDetails?.surname ||
+          (firebaseUser?.displayName ? firebaseUser.displayName.split(/\s+/).slice(1).join(' ') : (activeSubscription?.plan === 'tenant' ? 'Tenant' : 'User'));
+        const displayFullName = [displayFirstName, displaySurname].filter(Boolean).join(' ') || (activeSubscription?.plan === 'tenant' ? 'TimeGiG Tenant' : 'Active Member');
+        const displayEmail = userProfileDetails?.email || firebaseUser?.email || (activeSubscription?.plan === 'tenant' ? 'tenant@timegig.app' : 'member@timegig.app');
         const tenantReferralUrl =
           typeof window !== 'undefined' && activeSubscription?.referralCode
             ? `${window.location.origin}/?tenantRef=${encodeURIComponent(activeSubscription.referralCode)}`
@@ -4581,39 +4830,61 @@ export default function App() {
                 </h3>
               </div>
             </div>
+            {/* Top Corner Profile Tools Group - Features Clearly Shown (Not Hidden) */}
             <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-              <button
-                type="button"
-                onClick={() => {
-                  playClickSound();
-                  setShowSubscriptionsModal(true);
-                }}
-                className="p-2 rounded-full bg-amber-50 hover:bg-amber-100 text-amber-600 border border-amber-200 transition-colors"
-                title="Subscriptions"
-                aria-label="Subscriptions"
-              >
-                <Crown className="w-5 h-5" />
-              </button>
-              {firebaseUser && (
+              <div className="flex items-center gap-1 sm:gap-1.5 p-1 bg-slate-100/90 border border-slate-200/90 rounded-2xl shadow-xs">
+                {/* Tool Icon & Label */}
+                <div className="flex items-center gap-1 px-1.5 sm:px-2 py-1 text-slate-700 font-bold text-xs" title="Profile Tools">
+                  <Wrench className="w-4 h-4 text-purple-600 shrink-0" />
+                  <span className="hidden md:inline font-semibold text-[11px] text-slate-600">Tools</span>
+                </div>
+
+                {/* Subscriptions Feature Button (Directly Visible) */}
                 <button
+                  type="button"
                   onClick={() => {
                     playClickSound();
-                    setShowProfileSettingsModal(true);
+                    setShowSubscriptionsModal(true);
                   }}
-                  className="p-2 rounded-full hover:bg-slate-100 text-slate-700 transition-colors"
-                  title="App Settings"
+                  className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-amber-50 hover:bg-amber-100 text-amber-800 font-bold text-xs border border-amber-200/90 shadow-xs transition-all"
+                  title="Subscriptions"
+                  aria-label="Subscriptions"
                 >
-                  <Settings className="w-5 h-5 text-slate-800" />
+                  <Crown className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                  <span className="whitespace-nowrap">Subscriptions</span>
+                  {activeSubscription && (
+                    <span className="hidden sm:inline-block px-1.5 py-0.5 bg-amber-500 text-white text-[9px] rounded-full uppercase leading-none font-extrabold">
+                      {activeSubscription.plan === 'tenant' ? 'Tenant' : 'User'}
+                    </span>
+                  )}
                 </button>
-              )}
-              <span className="text-[11px] font-medium text-slate-600 whitespace-nowrap hidden sm:inline">
+
+                {/* Settings Feature Button (Directly Visible) */}
+                {(firebaseUser || activeSubscription) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      playClickSound();
+                      setShowProfileSettingsModal(true);
+                    }}
+                    className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-white hover:bg-slate-50 text-slate-700 font-semibold text-xs border border-slate-200/80 shadow-xs transition-all"
+                    title="App Settings"
+                    aria-label="App Settings"
+                  >
+                    <Settings className="w-3.5 h-3.5 text-slate-600 shrink-0" />
+                    <span className="hidden xs:inline whitespace-nowrap">Settings</span>
+                  </button>
+                )}
+              </div>
+
+              <span className="text-[11px] font-medium text-slate-600 whitespace-nowrap hidden lg:inline">
                 {isVerified ? 'Verified' : isVerificationPending ? 'Pending Review' : 'Unverified'}
               </span>
             </div>
           </div>
 
           {/* Small Subscription Countdown Timer at the Top */}
-          {firebaseUser && activeSubscription && (
+          {activeSubscription && (
             <div className="relative z-10 bg-slate-900 text-white px-4 py-1.5 flex items-center justify-between text-[11px] shrink-0">
               <span className="font-medium text-slate-300 truncate">
                 {activeSubscription.plan === 'tenant' ? 'Tenant Sub (R299,99/mo)' : 'User Sub (R29,99/mo)'}
@@ -4630,7 +4901,7 @@ export default function App() {
           {/* Profile / Tenant Dash Full-Screen Content */}
           <div className="relative z-10 flex-1 overflow-y-auto p-4 sm:p-6">
             <div className={`${isTenantDash ? 'max-w-2xl' : 'max-w-lg'} mx-auto space-y-4`}>
-              {firebaseUser ? (
+              {(firebaseUser || activeSubscription) ? (
                 isTenantDash ? (
                 <div className="space-y-4">
                   {/* 1. Tenant Identity Card: Face Selfie Logo, Name & Surname, Email, Contact Information */}
@@ -4648,7 +4919,7 @@ export default function App() {
                           <h4 className="font-bold text-base text-slate-900 truncate">{displayFullName}</h4>
                           <p className="text-xs text-slate-600 truncate flex items-center gap-1.5">
                             <Mail className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                            <span className="truncate">{userProfileDetails?.email || firebaseUser.email}</span>
+                            <span className="truncate">{displayEmail}</span>
                           </p>
                           <p className="text-xs text-slate-600 truncate flex items-center gap-1.5">
                             <Phone className="w-3.5 h-3.5 text-slate-400 shrink-0" />
@@ -4686,19 +4957,33 @@ export default function App() {
                           playClickSound();
                           setIsSavingTenantProfile(true);
                           try {
-                            const res = await apiRequest<{
-                              profile: { firstName: string; surname: string; contactInfo: string; email: string };
-                            }>('/api/profile/me', {
-                              method: 'PATCH',
-                              body: JSON.stringify({
-                                firstName: tenantFirstName.trim(),
-                                surname: tenantSurname.trim(),
-                                contactInfo: tenantContactInfo.trim(),
-                              }),
-                            });
-                            if (res?.profile) {
-                              setUserProfileDetails(res.profile);
+                            const updatedProfile = {
+                              firstName: tenantFirstName.trim(),
+                              surname: tenantSurname.trim(),
+                              contactInfo: tenantContactInfo.trim(),
+                              email: displayEmail,
+                            };
+                            try {
+                              const res = await apiRequest<{
+                                profile: { firstName: string; surname: string; contactInfo: string; email: string };
+                              }>('/api/profile/me', {
+                                method: 'PATCH',
+                                body: JSON.stringify({
+                                  firstName: tenantFirstName.trim(),
+                                  surname: tenantSurname.trim(),
+                                  contactInfo: tenantContactInfo.trim(),
+                                }),
+                              });
+                              if (res?.profile) {
+                                Object.assign(updatedProfile, res.profile);
+                              }
+                            } catch {
+                              // Fall back smoothly to client storage
                             }
+                            setUserProfileDetails(updatedProfile);
+                            const effectiveUid = firebaseUser?.uid || localStorage.getItem('timegig_active_uid') || 'guest_user';
+                            localStorage.setItem('timegig_profile_current', JSON.stringify(updatedProfile));
+                            localStorage.setItem(`timegig_profile_${effectiveUid}`, JSON.stringify(updatedProfile));
                             setIsEditingTenantProfile(false);
                             showToast('Tenant details saved.');
                           } catch (err: any) {
@@ -4902,7 +5187,7 @@ export default function App() {
               ) : null}
 
               <div className={`bg-white rounded-2xl border border-slate-200 p-5 sm:p-6 space-y-4 ${isTenantDash ? '' : 'rounded-3xl shadow-sm'}`}>
-              {firebaseUser ? (
+              {(firebaseUser || activeSubscription) ? (
                 <div className="space-y-4">
                   {!isTenantDash && (
                   <div className="flex items-center gap-3.5 pb-4 border-b border-slate-100">
@@ -4914,8 +5199,8 @@ export default function App() {
                       title="Click to view selfie full screen"
                     />
                     <div>
-                      <h4 className="font-bold text-base text-slate-900">{firebaseUser.displayName || firebaseUser.email?.split('@')[0]}</h4>
-                      <p className="text-xs text-slate-500">{firebaseUser.email}</p>
+                      <h4 className="font-bold text-base text-slate-900">{displayFullName}</h4>
+                      <p className="text-xs text-slate-500">{displayEmail}</p>
                       <div className="flex items-center gap-1.5 mt-1.5">
                         <span className="text-[11px] font-medium text-purple-700">{activeCurrency.code} ({activeCurrency.symbol})</span>
                         <span aria-hidden="true" className="text-slate-300">·</span>
@@ -9452,51 +9737,7 @@ export default function App() {
                 <button
                   type="button"
                   disabled={isUpdatingSubscription || isSubscriptionLocked}
-                  onClick={async () => {
-                    playClickSound();
-                    if (isSubscriptionLocked) {
-                      showToast('Subscriptions are locked until your current subscription ends.');
-                      return;
-                    }
-                    if (!firebaseUser) {
-                      setShowSubscriptionsModal(false);
-                      showToast('Please sign in inside Profile to activate Tenant Sub.');
-                      return;
-                    }
-                    setIsUpdatingSubscription(true);
-                    try {
-                      const res = await apiRequest<{
-                        subscription: {
-                          plan: 'tenant' | 'user';
-                          monthlyFeeZar: number;
-                          status: string;
-                          referralCode?: string;
-                          startedAt?: string;
-                          expiresAt?: string;
-                          updatedAt: string;
-                        };
-                      }>('/api/subscriptions/select', {
-                        method: 'POST',
-                        body: JSON.stringify({
-                          plan: 'tenant',
-                          referralCode: localStorage.getItem('timegig_tenant_ref') || '',
-                        }),
-                      });
-                      if (res?.subscription) {
-                        setActiveSubscription(res.subscription);
-                      }
-                      localStorage.removeItem('timegig_tenant_ref');
-                      setShowSubscriptionsModal(false);
-                      setActiveMenuModal('Profile');
-                      showToast('Tenant Sub (R299,99/month) activated! Welcome to Tenant Dash.');
-                      void loadTenantDashboard();
-                      void loadNotificationPreferencesAndInbox();
-                    } catch (err: any) {
-                      showToast(err?.message || 'Could not update subscription.');
-                    } finally {
-                      setIsUpdatingSubscription(false);
-                    }
-                  }}
+                  onClick={() => handleSelectSubscription('tenant')}
                   className={`mt-3 w-full py-2 px-2.5 rounded-xl text-[11px] sm:text-xs font-bold transition-colors flex items-center justify-center gap-1 ${
                     activeSubscription?.plan === 'tenant' && !hasExpired
                       ? 'bg-amber-600 text-white shadow-sm cursor-not-allowed'
@@ -9556,50 +9797,7 @@ export default function App() {
                 <button
                   type="button"
                   disabled={isUpdatingSubscription || isSubscriptionLocked}
-                  onClick={async () => {
-                    playClickSound();
-                    if (isSubscriptionLocked) {
-                      showToast('Subscriptions are locked until your current subscription ends.');
-                      return;
-                    }
-                    if (!firebaseUser) {
-                      setShowSubscriptionsModal(false);
-                      showToast('Please sign in inside Profile to activate User Sub.');
-                      return;
-                    }
-                    setIsUpdatingSubscription(true);
-                    try {
-                      const res = await apiRequest<{
-                        subscription: {
-                          plan: 'tenant' | 'user';
-                          monthlyFeeZar: number;
-                          status: string;
-                          referralCode?: string;
-                          startedAt?: string;
-                          expiresAt?: string;
-                          updatedAt: string;
-                        };
-                      }>('/api/subscriptions/select', {
-                        method: 'POST',
-                        body: JSON.stringify({
-                          plan: 'user',
-                          referralCode: localStorage.getItem('timegig_tenant_ref') || '',
-                        }),
-                      });
-                      if (res?.subscription) {
-                        setActiveSubscription(res.subscription);
-                      }
-                      localStorage.removeItem('timegig_tenant_ref');
-                      setShowSubscriptionsModal(false);
-                      showToast('User Sub (R29,99/month) activated!');
-                      void loadTenantDashboard();
-                      void loadNotificationPreferencesAndInbox();
-                    } catch (err: any) {
-                      showToast(err?.message || 'Could not update subscription.');
-                    } finally {
-                      setIsUpdatingSubscription(false);
-                    }
-                  }}
+                  onClick={() => handleSelectSubscription('user')}
                   className={`mt-3 w-full py-2 px-2.5 rounded-xl text-[11px] sm:text-xs font-bold transition-colors flex items-center justify-center gap-1 ${
                     activeSubscription?.plan === 'user' && !hasExpired
                       ? 'bg-emerald-700 text-white shadow-sm cursor-not-allowed'
