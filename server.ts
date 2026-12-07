@@ -166,7 +166,6 @@ async function requireAuth(req: AuthenticatedRequest, res: Response, next: NextF
   }
 }
 
-// Initialize SQLite database for all non-auth user & application data
 const preferredDataDir = process.env.VERCEL
   ? path.resolve(os.tmpdir(), 'timegig-data')
   : path.resolve(process.cwd(), 'data');
@@ -969,19 +968,20 @@ export function createExpressApp(options?: {
 
   app.use((req, res, next) => {
     const origin = req.headers.origin;
-    if (
-      origin &&
-      (origin.endsWith('.vercel.app') ||
-        origin.endsWith('.run.app') ||
-        origin.startsWith('http://localhost:') ||
-        origin.startsWith('http://127.0.0.1:') ||
-        (process.env.APP_URL && origin === process.env.APP_URL))
-    ) {
+    const allowed =
+      !origin ||
+      origin.endsWith('.vercel.app') ||
+      origin.endsWith('.run.app') ||
+      origin.startsWith('http://localhost:') ||
+      origin.startsWith('http://127.0.0.1:') ||
+      (process.env.APP_URL && origin === process.env.APP_URL);
+
+    if (allowed && origin) {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Vary', 'Origin');
-      res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PATCH,PUT,DELETE,OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
     }
+    res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PATCH,PUT,DELETE,OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
     if (req.method === 'OPTIONS') {
       res.status(204).end();
       return;
